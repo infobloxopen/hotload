@@ -137,6 +137,19 @@ func TestRedactError(t *testing.T) {
 			absent: []string{"FAKEhead"},
 		},
 		{
+			name: "key/value DSN with a space in the password, lib/pq message",
+			// The format of the message is the one of lib/pq.
+			err:    fmt.Errorf(`missing "=" after %q in connection info string"`, `b'c\d`),
+			dsn:    `host=db.example.test password=FAKEa b'c\d dbname=appdb`,
+			absent: []string{"b'c"},
+		},
+		{
+			name:   "key/value DSN with an equals sign after a space in the password",
+			err:    fmt.Errorf("unrecognized configuration parameter %q: %w", "b'cd", sentinel),
+			dsn:    `host=db.example.test password=FAKEa b'cd=ef dbname=appdb`,
+			absent: []string{"b'cd"},
+		},
+		{
 			name:      "message without the DSN is unchanged",
 			err:       fmt.Errorf("connection refused: %w", sentinel),
 			dsn:       "postgres://alice:FAKEpwSecret@db.example.test/appdb",

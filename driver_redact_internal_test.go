@@ -133,6 +133,8 @@ func TestChanGroupOpenLibPQErrorHasNoSecret(t *testing.T) {
 	}{
 		{"url form with a hash in the password", "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail"}},
 		{"url form with a bad escape in the password", "postgres://alice:FAKEhead%zzFAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail", "%zz"}},
+		// lib/pq quotes the word after the space: missing "=" after "b'c\\d".
+		{"key/value form with a space in the password", `host=db.example.test password=FAKEa b'c\d dbname=appdb`, []string{"FAKEa", "b'c"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

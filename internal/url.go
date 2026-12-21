@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -673,7 +674,10 @@ var looseKeyRe = regexp.MustCompile(`(?:^|[\s;&?])([A-Za-z0-9_.-]+)[ \t]*=[ \t]*
 // a libpq string with an unquoted space in the password. The value of a
 // key ends where the next "key=" starts. It returns the value and each
 // part of it between spaces, quotes, ";" and "&", because an error
-// message can quote one part only.
+// message can quote one part only. It also returns each part between
+// spaces, and each part between spaces and "=": libpq reads the word after
+// an unquoted space as a key, up to the next space or "=", and its error
+// quotes that word (missing "=" after "b'c\\d").
 func looseSecrets(dsn string) []string {
 	var out []string
 	locs := looseKeyRe.FindAllStringSubmatchIndex(dsn, -1)
@@ -690,6 +694,10 @@ func looseSecrets(dsn string) []string {
 		out = append(out, strings.FieldsFunc(val, func(r rune) bool {
 			return r == ';' || r == '&' || r == '\'' || r == '"' || r == ' ' ||
 				r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f'
+		})...)
+		out = append(out, strings.Fields(val)...)
+		out = append(out, strings.FieldsFunc(val, func(r rune) bool {
+			return r == '=' || unicode.IsSpace(r)
 		})...)
 	}
 	return out
