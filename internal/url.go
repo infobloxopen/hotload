@@ -697,17 +697,30 @@ func passwordPieces(raw string) []string {
 	fieldSep := func(r rune) bool { return strings.ContainsRune("@/?#", r) }
 	wordSep := func(r rune) bool { return strings.ContainsRune("@/?#&=;+", r) || unicode.IsSpace(r) }
 	requestWordSep := func(r rune) bool { return strings.ContainsRune("?&=+", r) || unicode.IsSpace(r) }
+	queryWordSep := func(r rune) bool { return strings.ContainsRune("#&=+", r) || unicode.IsSpace(r) }
+	requestQueryWordSep := func(r rune) bool { return strings.ContainsRune("&=+", r) || unicode.IsSpace(r) }
 	hostSep := func(r rune) bool { return r == ':' || r == ',' }
 	var out []string
-	for _, v := range []string{raw, unescapeOrRaw(raw), queryValue(raw)} {
-		for _, sep := range []func(rune) bool{fieldSep, wordSep, requestWordSep} {
-			for _, p := range strings.FieldsFunc(v, sep) {
-				for _, f := range []string{p, unescapeOrRaw(p), queryValue(p)} {
-					out = append(out, f, url.QueryEscape(f))
+	split := func(s string, seps ...func(rune) bool) {
+		for _, v := range []string{s, unescapeOrRaw(s), queryValue(s)} {
+			for _, sep := range seps {
+				for _, p := range strings.FieldsFunc(v, sep) {
+					for _, f := range []string{p, unescapeOrRaw(p), queryValue(p)} {
+						out = append(out, f, url.QueryEscape(f))
+					}
+					out = append(out, strings.FieldsFunc(p, hostSep)...)
 				}
-				out = append(out, strings.FieldsFunc(p, hostSep)...)
 			}
 		}
+	}
+	split(raw, fieldSep, wordSep, requestWordSep)
+	// The query of url.Parse starts at the first raw "?". After it, "?",
+	// "/" and "@" are bytes of a key or a value, so a key can join the
+	// parts around a later "?" (missing "=" after "ab?cd"). The text after
+	// the first "?" is split where a query word ends: at "#&=+" and
+	// whitespace, and at "&=+" and whitespace for url.ParseRequestURI.
+	if q := strings.IndexByte(raw, '?'); q >= 0 {
+		split(raw[q+1:], queryWordSep, requestQueryWordSep)
 	}
 	return out
 }

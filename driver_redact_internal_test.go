@@ -95,6 +95,9 @@ func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
 		// userinfo and RedactUrl keeps the key.
 		{"driver options, a question mark and an exclamation mark in the password", "postgres://alice:2024?FAKEsecret!Word@db.example.test/appdb", options, []string{"FAKEsecret", "FAKEsecret%21Word"}},
 		{"driver options, a question mark and parentheses in the password", "postgres://alice:?FAKE(secret)Word@db.example.test:5432/appdb?sslmode=disable", options, []string{"FAKE%28secret", "FAKE%28secret%29Word"}},
+		// Each part between the two "?" is shorter than minSecretLen; the
+		// encoded key holds them joined: "ab%3Fcd".
+		{"driver options and two question marks in the password", "postgres://alice:?ab?cd&x@db.example.test:5432/appdb?sslmode=disable", options, []string{"ab%3Fcd"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -235,10 +238,15 @@ func TestChanGroupOpenLibPQErrorHasNoSecret(t *testing.T) {
 		// libpq ends the quoted value at the second quote and reads the
 		// text after it as a key.
 		{"key/value form with text after the closing quote", `host=db.example.test password='x'FA"KE'wo"rd dbname=appdb`, []string{`KE'wo`}},
+		// url.Parse starts the query at the first "?", so a later "?" is a
+		// byte of the query key: missing "=" after "ab?cd". Each part
+		// around the second "?" is shorter than minSecretLen.
+		{"url form with two question marks in the password", "postgres://alice:?ab?cd+x@db.example.test:5432/appdb?sslmode=disable", []string{"ab?cd"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := openWithDriver(&pq.Driver{}, tc.dsn)
+			// noDNSDriver: a case that passes the parser sends no DNS query.
+			_, err := openWithDriver(noDNSDriver{}, tc.dsn)
 			if err == nil || !strings.Contains(err.Error(), "connection info string") && !strings.Contains(err.Error(), "invalid connection string") {
 				t.Fatalf("chanGroup.Open: expected a parse error of lib/pq, got %v", err)
 			}
