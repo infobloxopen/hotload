@@ -185,6 +185,8 @@ func TestChanGroupOpenLibPQDialErrorHasNoSecret(t *testing.T) {
 		{"at and slash in the password", "postgres://alice:FAKEhead@FAKEmid/tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
 		{"at, hash and a port", "postgres://alice:Spring@FAKE2026#x@db.example.test:5432/appdb?sslmode=disable", nil, []string{"FAKE2026"}},
 		{"at, port and hash in the password", "postgres://alice:FAKEhead@FAKEmid:5432#tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
+		// A host can hold "=": the parts around it are too short to find.
+		{"at, equals sign and hash in the password", "postgres://alice:FAKEhead@ab=cd#tail@db.example.test/appdb", nil, []string{"ab=cd"}},
 		// The driver options make chanGroup.Open encode the query again:
 		// the "@" becomes "%40", and the merged DSN has no userinfo.
 		{"driver options and a colon in the password", "postgres://alice:FAKEpw:/x?y=@db.example.test/appdb", map[string]string{"application_name": "x"}, []string{"FAKEpw"}},
@@ -235,4 +237,20 @@ func TestChanGroupOpenLibPQErrorHasNoSecret(t *testing.T) {
 			assertNoSecret(t, "chanGroup.Open", err, tc.secrets...)
 		})
 	}
+}
+
+// TestChanGroupOpenLibPQOptionsParseErrorHasNoSecret uses the lib/pq
+// driver with driver options. mergeConnStringOptions reads the DSN with
+// url.ParseRequestURI, which does not cut a fragment: a raw "#" in the
+// password becomes a part of a query key, and lib/pq quotes the first
+// word of that key.
+func TestChanGroupOpenLibPQOptionsParseErrorHasNoSecret(t *testing.T) {
+	// Each part of "FK#ab" between "#" and spaces is shorter than
+	// minSecretLen, so only the whole word can be found.
+	dsn := "postgres://alice:?FK#ab FAKEword=x@db.example.test/appdb"
+	_, err := openWithDriverOptions(noDNSDriver{}, dsn, map[string]string{"application_name": "x"})
+	if err == nil || !strings.Contains(err.Error(), "connection info string") {
+		t.Fatalf("chanGroup.Open: expected a parse error of lib/pq, got %v", err)
+	}
+	assertNoSecret(t, "chanGroup.Open", err, "FK#ab")
 }

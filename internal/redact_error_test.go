@@ -164,6 +164,12 @@ func TestRedactError(t *testing.T) {
 			absent: []string{"FAKEmid"},
 		},
 		{
+			name:   "message quotes a host part of the password with an equals sign",
+			err:    fmt.Errorf("dial tcp: lookup %s: no such host: %w", "ab=cd", sentinel),
+			dsn:    "postgres://alice:FAKEhead@ab=cd#tail@db.example.test/appdb",
+			absent: []string{"ab=cd"},
+		},
+		{
 			// url.Parse reads the text after the "?" as the query, and the
 			// driver quotes the first word of a key ("+" is a space).
 			name:   "message quotes a word of the password after a question mark",

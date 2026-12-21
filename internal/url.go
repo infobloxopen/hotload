@@ -672,18 +672,32 @@ func secretsOf(dsn string) []string {
 // password holds a raw "@", "/", "?" or "#", url.Parse can read a part of
 // it as the host (lib/pq dials it: "lookup part: no such host"), the path,
 // or the keys and values of the query (lib/pq copies a key into its
-// key/value string: missing "=" after "part"). The parts are split at
-// "@/?#&=;+", at whitespace, and also at ":" and ",", which separate a
-// host from its port and the hosts of a list. The password is split as it
-// is and after each of the two decodings (a "+" is a space in a query).
+// key/value string: missing "=" after "part"). The password is split in
+// three ways:
+//
+//   - at "@/?#", where the fields of the URL end (a host can hold "&",
+//     "=", ";" and "+");
+//   - also at "&=;+" and whitespace, where the keys, the values and the
+//     words of a query end;
+//   - at "?&=+" and whitespace only. url.ParseRequestURI, which
+//     mergeConnStringOptions uses, does not cut a fragment, so for it a
+//     "#" is a part of the query.
+//
+// Each part is also split at ":" and ",", which separate a host from its
+// port and the hosts of a list. The password is split as it is and after
+// each of the two decodings (a "+" is a space in a query).
 func passwordPieces(raw string) []string {
-	sep := func(r rune) bool { return strings.ContainsRune("@/?#&=;+", r) || unicode.IsSpace(r) }
+	fieldSep := func(r rune) bool { return strings.ContainsRune("@/?#", r) }
+	wordSep := func(r rune) bool { return strings.ContainsRune("@/?#&=;+", r) || unicode.IsSpace(r) }
+	requestWordSep := func(r rune) bool { return strings.ContainsRune("?&=+", r) || unicode.IsSpace(r) }
 	hostSep := func(r rune) bool { return r == ':' || r == ',' }
 	var out []string
 	for _, v := range []string{raw, unescapeOrRaw(raw), queryValue(raw)} {
-		for _, p := range strings.FieldsFunc(v, sep) {
-			out = append(out, p, unescapeOrRaw(p), queryValue(p))
-			out = append(out, strings.FieldsFunc(p, hostSep)...)
+		for _, sep := range []func(rune) bool{fieldSep, wordSep, requestWordSep} {
+			for _, p := range strings.FieldsFunc(v, sep) {
+				out = append(out, p, unescapeOrRaw(p), queryValue(p))
+				out = append(out, strings.FieldsFunc(p, hostSep)...)
+			}
 		}
 	}
 	return out
