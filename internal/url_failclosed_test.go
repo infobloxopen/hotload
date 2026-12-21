@@ -138,6 +138,8 @@ func TestRedactUrlURLForm(t *testing.T) {
 	for _, name := range []string{
 		"password", "pass", "passwd", "pwd", "sslpassword",
 		"PASSWORD", "Pwd", "client_secret", "SecretKey", "api_token", "accessToken",
+		"db_password", "passphrase", "passcode", "privateKey", "api_key",
+		"credentials", "wallet%20password", "password+", "user_pwd",
 	} {
 		cases = append(cases, redactCase{
 			name:   "query " + name,
@@ -213,6 +215,12 @@ func TestRedactUrlKeyValueForm(t *testing.T) {
 			input: "host=db.example.test passfile=/home/app/.pgpass dbname=appdb",
 			keep:  []string{"passfile=/home/app/.pgpass", "dbname=appdb"},
 		},
+		{
+			name:   "secret key names outside the exact list",
+			input:  "host=db.example.test db_password=FAKEdbpass passphrase=FAKEphrase privateKey=FAKEprivkey dbname=appdb",
+			absent: []string{"FAKEdbpass", "FAKEphrase", "FAKEprivkey"},
+			keep:   []string{"host=db.example.test", "dbname=appdb"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { checkRedact(t, tc) })
@@ -274,6 +282,126 @@ func TestRedactUrlFailsClosed(t *testing.T) {
 		{
 			name:  "empty",
 			input: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { checkRedact(t, tc) })
+	}
+}
+
+// An "@" is legal in a query value. net/url and the drivers read the whole
+// value as the secret, so the part after the "@" must not become the host.
+func TestRedactUrlAtSignInQuerySecret(t *testing.T) {
+	cases := []redactCase{
+		{
+			name:   "query password is the last parameter",
+			input:  "postgres://db.example.test/appdb?sslmode=require&password=FAKEP@ssw0rdTail",
+			absent: []string{"FAKEP", "ssw0rdTail", "---P"},
+			keep:   []string{"postgres://" + unparsableRedacted},
+		},
+		{
+			name:   "query sslpassword with a host-like tail",
+			input:  "postgres://alice:FAKEpwSecret@db.example.test/appdb?sslpassword=FAKEkey@tailpart:5432",
+			absent: []string{"FAKEpwSecret", "FAKEkey", "tailpart"},
+			keep:   []string{"postgres://" + unparsableRedacted},
+		},
+		{
+			name:   "query password followed by a fragment",
+			input:  "postgres://db.example.test/appdb?password=FAKEx@tailpart#frag",
+			absent: []string{"FAKEx", "tailpart"},
+			keep:   []string{"postgres://" + unparsableRedacted},
+		},
+		{
+			name:   "query password followed by a path-like tail",
+			input:  "postgres://db.example.test/appdb?password=FAKEhead@FAKEtail/x",
+			absent: []string{"FAKEhead", "FAKEtail"},
+		},
+		{
+			name:   "digits only",
+			input:  "postgresql://db.example.test/app?password=0000@000000",
+			absent: []string{"0000@", "000000", "---0"},
+		},
+		{
+			// The user part ends at the ":" inside the password, so its
+			// last character is a character of the password.
+			name:   "secret query before an at sign in the fragment",
+			input:  "postgres://db.example.test/appdb?password=FAKEheadZ:FAKEtail#x@tailhost",
+			absent: []string{"FAKEheadZ", "FAKEtail", "---Z"},
+		},
+		{
+			name:   "at sign in the fragment after a query",
+			input:  "postgres://db.example.test/appdb?sslmode=disable#FAKEhead@FAKEtail",
+			absent: []string{"FAKEhead", "FAKEtail"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { checkRedact(t, tc) })
+	}
+}
+
+// A value that holds its own sensitive "key=value" pair is redacted too.
+func TestRedactUrlNestedSecretPair(t *testing.T) {
+	cases := []redactCase{
+		{
+			name:   "encoded in a query value",
+			input:  "postgres://alice:FAKEpwSecret@db.example.test/appdb?options=-c%20password%3DFAKEopt&sslmode=disable",
+			absent: []string{"FAKEpwSecret", "FAKEopt"},
+			keep:   []string{"@db.example.test/appdb", "options=", "&sslmode=disable"},
+		},
+		{
+			name:   "quoted key/value",
+			input:  "host=db.example.test options='-c password=FAKEopt' dbname=appdb",
+			absent: []string{"FAKEopt"},
+			keep:   []string{"host=db.example.test", "options=", "dbname=appdb"},
+		},
+		{
+			name:  "a nested pair without a secret is kept",
+			input: "host=db.example.test options='-c search_path=app' dbname=appdb",
+			keep:  []string{"options='-c search_path=app'"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { checkRedact(t, tc) })
+	}
+}
+
+// A raw ";" in a query secret does not end the secret in the log line.
+func TestRedactUrlSemicolonInQuerySecret(t *testing.T) {
+	checkRedact(t, redactCase{
+		input:  "postgres://db.example.test/appdb?password=FAKEab;FAKEcdTail&sslmode=disable",
+		absent: []string{"FAKEab", "FAKEcdTail"},
+		keep:   []string{"db.example.test/appdb", "password=", "&sslmode=disable"},
+	})
+}
+
+// Connection strings with ";" between the pairs (as go-mssqldb and ODBC
+// accept) are not libpq key/value strings. They must not come back
+// unchanged.
+func TestRedactUrlSemicolonSeparatedPairs(t *testing.T) {
+	cases := []redactCase{
+		{
+			name:   "ADO.NET style",
+			input:  "server=db.example.test;user id=alice;password=FAKEadoSecret;database=app",
+			absent: []string{"FAKEadoSecret"},
+			keep:   []string{unparsableRedacted},
+		},
+		{
+			name:   "ODBC style",
+			input:  "Server=db.example.test;Uid=alice;Pwd=FAKEodbcSecret;",
+			absent: []string{"FAKEodbcSecret"},
+			keep:   []string{unparsableRedacted},
+		},
+		{
+			name:   "spaces after the separators",
+			input:  "server=db.example.test; user id=alice; password=FAKEadoSecret; database=app",
+			absent: []string{"FAKEadoSecret"},
+			keep:   []string{unparsableRedacted},
+		},
+		{
+			name:   "equal sign in an unquoted value",
+			input:  "host=db.example.test options=x;pwd=FAKEkvSecret dbname=appdb",
+			absent: []string{"FAKEkvSecret"},
+			keep:   []string{unparsableRedacted},
 		},
 	}
 	for _, tc := range cases {

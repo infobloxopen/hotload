@@ -51,6 +51,11 @@ var (
 //   - Key/value form ("host=h port=5432 user=u password=p dbname=d"),
 //     with single-quoted values and backslash escapes: the user and the
 //     sensitive values are redacted the same way; other pairs are kept.
+//     An unquoted value that contains "=" or ";" (for example pairs
+//     separated by ";", as in "server=h;password=p") does not tokenize.
+//
+// In both forms, a value that holds its own sensitive "key=value" pair
+// (for example options='-c password=p') is redacted too.
 //
 // RedactUrl fails closed: when it cannot classify or tokenize the input,
 // it returns UnparsableRedacted (with the URL scheme, if one is known)
@@ -90,15 +95,27 @@ func redactSecret(secret string) string {
 	return token
 }
 
+// secretKeyParts are the parts of a parameter or key name that mark its
+// value as a secret ("password", "db_password", "passphrase", "Pwd",
+// "privateKey", "client_secret", "api_token", "credentials", ...).
+var secretKeyParts = []string{"pass", "pwd", "secret", "token", "key", "credential"}
+
 // isSecretKey reports whether the value of a parameter or key must not be
-// logged.
+// logged. It matches parts of the name, so that it also catches names that
+// it does not know. Only the exact libpq names "passfile" and "sslkey",
+// whose values are file paths, are kept.
 func isSecretKey(key string) bool {
 	k := strings.ToLower(key)
 	switch k {
-	case "password", "pass", "passwd", "pwd", "sslpassword":
-		return true
+	case "passfile", "sslkey":
+		return false
 	}
-	return strings.Contains(k, "secret") || strings.Contains(k, "token")
+	for _, p := range secretKeyParts {
+		if strings.Contains(k, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // unescapeOrRaw decodes percent escapes, or returns the input unchanged
@@ -115,14 +132,19 @@ func unescapeOrRaw(s string) string {
 //
 // The userinfo ends at the LAST "@" of the input, not at the first "/",
 // "?" or "#" as url.Parse assumes: a password may contain these
-// characters without percent-encoding. When a query value contains "@",
-// this hides the host too, which is safe.
+// characters without percent-encoding. An "@" is also legal in a query
+// value, where url.Parse and the drivers read it as part of the value.
+// When the last "@" can be read in that way (see atMayBeInQuery), the
+// result is the placeholder.
 func redactURLForm(dsn, prefix string) string {
 	scheme := strings.TrimSuffix(prefix, "//")
 	rest := dsn[len(prefix):]
 
 	username, password := "", ""
 	if at := strings.LastIndex(rest, "@"); at >= 0 {
+		if atMayBeInQuery(rest, at) {
+			return scheme + "//" + UnparsableRedacted
+		}
 		userinfo := rest[:at]
 		rest = rest[at+1:]
 		if colon := strings.Index(userinfo, ":"); colon >= 0 {
@@ -160,42 +182,149 @@ func redactURLForm(dsn, prefix string) string {
 	return uri.String()
 }
 
+// standardQuery returns the raw query of rest (the input after
+// "scheme://") as url.Parse finds it: the text after the first "?" and
+// before the next "#". The query is empty if a "#" comes before the first
+// "?". It also returns the index of the first "?" and the end of the query.
+func standardQuery(rest string) (query string, start, end int, ok bool) {
+	q := strings.IndexByte(rest, '?')
+	if q < 0 {
+		return "", 0, 0, false
+	}
+	if h := strings.IndexByte(rest, '#'); h >= 0 && h < q {
+		return "", 0, 0, false
+	}
+	end = len(rest)
+	if h := strings.IndexByte(rest[q:], '#'); h >= 0 {
+		end = q + h
+	}
+	return rest[q+1 : end], q, end, true
+}
+
+// atMayBeInQuery reports whether the "@" at index at of rest (the input
+// after "scheme://") can be a part of the query or of the fragment after
+// it, as url.Parse reads the input. Then the text after the "@" can be the
+// end of a secret and must not be logged as the host. This is true when
+// url.Parse finds a query (a "?" before any "#"), the "@" is after the
+// "?", and:
+//
+//   - the query has a sensitive key (see isSecretKey), or
+//   - the "@" is in the value of a query parameter, or
+//   - the "@" is in the fragment after the query.
+//
+// A password with a raw "#", or with a raw "?" and no "=" after it, is
+// still read as a password, because no other reading has a secret after
+// the "@".
+func atMayBeInQuery(rest string, at int) bool {
+	query, q, end, ok := standardQuery(rest)
+	if !ok || at < q {
+		return false
+	}
+	for _, s := range splitQuery(query) {
+		if s.secret() {
+			return true
+		}
+	}
+	if at >= end {
+		return true
+	}
+	segStart := q + 1 + strings.LastIndexAny(rest[q+1:at], "&;") + 1
+	return strings.Contains(rest[segStart:at], "=")
+}
+
+// querySeg is one parameter of a raw query.
+type querySeg struct {
+	rawKey string // the key as in the input
+	key    string // the decoded key ("" if keyErr)
+	keyErr bool   // the key is not a valid query escape
+	hasVal bool   // the parameter has an "="
+	rawVal string // the value as in the input
+	sep    byte   // the separator after the parameter, 0 at the end
+}
+
+// secret reports whether the value of the parameter must not be logged.
+func (s querySeg) secret() bool {
+	return s.hasVal && (isSecretKey(s.key) || isSecretKey(s.rawKey))
+}
+
+// splitQuery splits a raw query at "&" and ";". The value of a sensitive
+// key (see isSecretKey) ends only at the next "&": url.ParseQuery does
+// not accept a ";" in a parameter, so a raw ";" in a secret is a part of
+// the secret that the user wrote, not a separator.
+func splitQuery(rawQuery string) []querySeg {
+	var segs []querySeg
+	start := 0
+	for {
+		end := indexAnyOrLen(rawQuery, start, "&;")
+		s := querySeg{rawKey: rawQuery[start:end]}
+		if eq := strings.IndexByte(rawQuery[start:end], '='); eq >= 0 {
+			s.rawKey = rawQuery[start : start+eq]
+			s.hasVal = true
+			if k, err := url.QueryUnescape(s.rawKey); err == nil {
+				s.key = k
+			} else {
+				s.keyErr = true
+			}
+			if s.keyErr || s.secret() {
+				end = indexAnyOrLen(rawQuery, start, "&")
+			}
+			s.rawVal = rawQuery[start+eq+1 : end]
+		}
+		if end >= len(rawQuery) {
+			return append(segs, s)
+		}
+		s.sep = rawQuery[end]
+		segs = append(segs, s)
+		start = end + 1
+	}
+}
+
+// indexAnyOrLen returns the index of the first byte of chars in s at or
+// after from, or len(s) if there is none.
+func indexAnyOrLen(s string, from int, chars string) int {
+	if i := strings.IndexAny(s[from:], chars); i >= 0 {
+		return from + i
+	}
+	return len(s)
+}
+
+// queryValue decodes a raw query value, or returns it unchanged when it is
+// not a valid escape sequence.
+func queryValue(raw string) string {
+	if v, err := url.QueryUnescape(raw); err == nil {
+		return v
+	}
+	return raw
+}
+
 // redactQuery redacts the sensitive values of a raw query. It keeps the
 // order and the separators ("&" and ";") of the input, and does not
 // re-encode the values that it keeps.
 func redactQuery(rawQuery string) (string, bool) {
 	var b strings.Builder
-	start := 0
-	for i := 0; i <= len(rawQuery); i++ {
-		if i < len(rawQuery) && rawQuery[i] != '&' && rawQuery[i] != ';' {
-			continue
-		}
-		seg := rawQuery[start:i]
-		if eq := strings.Index(seg, "="); eq >= 0 {
-			key, err := url.QueryUnescape(seg[:eq])
-			if err != nil {
+	for _, s := range splitQuery(rawQuery) {
+		b.WriteString(s.rawKey)
+		if s.hasVal {
+			if s.keyErr {
 				return "", false
 			}
+			b.WriteByte('=')
 			switch {
-			case isSecretKey(key):
-				val := seg[eq+1:]
-				if v, err := url.QueryUnescape(val); err == nil {
-					val = v
-				}
-				seg = seg[:eq+1] + url.QueryEscape(redactSecret(val))
-			case strings.EqualFold(key, "user"):
-				val := seg[eq+1:]
-				if v, err := url.QueryUnescape(val); err == nil {
-					val = v
-				}
-				seg = seg[:eq+1] + url.QueryEscape(redactUser(val))
+			case s.secret():
+				b.WriteString(url.QueryEscape(redactSecret(queryValue(s.rawVal))))
+			case strings.EqualFold(s.key, "user"):
+				b.WriteString(url.QueryEscape(redactUser(queryValue(s.rawVal))))
+			case len(looseSecrets(queryValue(s.rawVal))) > 0:
+				// A value that holds its own sensitive "key=value", for
+				// example options=-c%20password%3Dp.
+				b.WriteString(url.QueryEscape(redactSecret(queryValue(s.rawVal))))
+			default:
+				b.WriteString(s.rawVal)
 			}
 		}
-		b.WriteString(seg)
-		if i < len(rawQuery) {
-			b.WriteByte(rawQuery[i])
+		if s.sep != 0 {
+			b.WriteByte(s.sep)
 		}
-		start = i + 1
 	}
 	return b.String(), true
 }
@@ -283,8 +412,11 @@ func tokenizeKeyValue(s string) ([]kvPair, bool) {
 		} else {
 			for i < len(s) && !isSpace(s[i]) {
 				c := s[i]
-				if c == '\'' {
-					// a quote inside an unquoted value
+				if c == '\'' || c == '=' || c == ';' {
+					// A quote inside an unquoted value, or a second "=" or
+					// a ";" (pairs separated by ";", as in
+					// "server=h;user id=u;password=p", which this
+					// tokenizer does not split).
 					return nil, false
 				}
 				if c == '\\' {
@@ -316,6 +448,10 @@ func redactKeyValue(s string, pairs []kvPair) string {
 			repl = redactSecret(p.value)
 		case strings.EqualFold(p.key, "user"):
 			repl = redactUser(p.value)
+		case len(looseSecrets(p.value)) > 0:
+			// A value that holds its own sensitive "key=value", for
+			// example options='-c password=p'.
+			repl = redactSecret(p.value)
 		default:
 			continue
 		}
@@ -367,40 +503,85 @@ func secretsOf(dsn string) []string {
 		}
 	}
 
+	userinfoPassword := func(userinfo string) {
+		if colon := strings.Index(userinfo, ":"); colon >= 0 {
+			raw := userinfo[colon+1:]
+			add(raw, unescapeOrRaw(raw))
+		}
+	}
+	querySecrets := func(rest string) {
+		query, _, _, ok := standardQuery(rest)
+		if !ok {
+			return
+		}
+		for _, s := range splitQuery(query) {
+			if !s.secret() {
+				add(looseSecrets(queryValue(s.rawVal))...)
+				continue
+			}
+			add(s.rawVal, queryValue(s.rawVal))
+			if semi := strings.IndexByte(s.rawVal, ';'); semi >= 0 {
+				// A parser that splits at ";" reads only this part.
+				add(s.rawVal[:semi], queryValue(s.rawVal[:semi]))
+			}
+		}
+	}
+
 	if m := urlPrefixRe.FindString(dsn); m != "" {
 		rest := dsn[len(m):]
+		// The reading of RedactUrl: the userinfo ends at the last "@".
 		if at := strings.LastIndex(rest, "@"); at >= 0 {
-			userinfo := rest[:at]
-			if colon := strings.Index(userinfo, ":"); colon >= 0 {
-				raw := userinfo[colon+1:]
-				add(raw, unescapeOrRaw(raw))
-			}
-			rest = rest[at+1:]
+			userinfoPassword(rest[:at])
+			querySecrets(rest[at+1:])
 		}
-		if q := strings.Index(rest, "?"); q >= 0 {
-			query := rest[q+1:]
-			if h := strings.Index(query, "#"); h >= 0 {
-				query = query[:h]
-			}
-			for _, seg := range strings.FieldsFunc(query, func(r rune) bool { return r == '&' || r == ';' }) {
-				if eq := strings.Index(seg, "="); eq >= 0 && isSecretKey(unescapeOrRaw(seg[:eq])) {
-					raw := seg[eq+1:]
-					dec, err := url.QueryUnescape(raw)
-					if err != nil {
-						dec = raw
-					}
-					add(raw, dec)
-				}
-			}
+		// The reading of url.Parse: the userinfo ends before the first
+		// "/", "?" or "#", and an "@" after them is in the path, the
+		// query or the fragment.
+		authEnd := indexAnyOrLen(rest, 0, "/?#")
+		if at := strings.LastIndex(rest[:authEnd], "@"); at >= 0 {
+			userinfoPassword(rest[:at])
 		}
-		return out
-	}
-	if pairs, ok := tokenizeKeyValue(dsn); ok {
+		querySecrets(rest)
+	} else if pairs, ok := tokenizeKeyValue(dsn); ok {
 		for _, p := range pairs {
 			if isSecretKey(p.key) {
 				add(dsn[p.valStart:p.valEnd], p.value)
+			} else {
+				add(looseSecrets(p.value)...)
 			}
 		}
+	}
+	add(looseSecrets(dsn)...)
+	return out
+}
+
+// looseKeyRe matches "key=" (with optional spaces around "=") at the start
+// of the input or after a space, ";", "&" or "?".
+var looseKeyRe = regexp.MustCompile(`(?:^|[\s;&?])([A-Za-z0-9_.-]+)[ \t]*=[ \t]*`)
+
+// looseSecrets finds the values of sensitive keys in a connection string
+// that does not tokenize, for example "server=h;user id=u;password=p" or
+// a libpq string with an unquoted space in the password. The value of a
+// key ends where the next "key=" starts. It returns the value and each
+// part of it between spaces, quotes, ";" and "&", because an error
+// message can quote one part only.
+func looseSecrets(dsn string) []string {
+	var out []string
+	locs := looseKeyRe.FindAllStringSubmatchIndex(dsn, -1)
+	for i, l := range locs {
+		if !isSecretKey(dsn[l[2]:l[3]]) {
+			continue
+		}
+		end := len(dsn)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		val := strings.TrimSpace(dsn[l[1]:end])
+		out = append(out, val)
+		out = append(out, strings.FieldsFunc(val, func(r rune) bool {
+			return r == ';' || r == '&' || r == '\'' || r == '"' || r == ' ' ||
+				r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f'
+		})...)
 	}
 	return out
 }

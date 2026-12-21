@@ -48,6 +48,48 @@ func TestRedactError(t *testing.T) {
 			absent: []string{"FAKEqsSecret"},
 		},
 		{
+			name:   "query password with an at sign",
+			err:    fmt.Errorf("bad password %s: %w", "FAKEP@ssw0rdTail", sentinel),
+			dsn:    "postgres://db.example.test/appdb?sslmode=require&password=FAKEP@ssw0rdTail",
+			absent: []string{"FAKEP", "ssw0rdTail"},
+		},
+		{
+			name:   "userinfo password when a query value has an at sign",
+			err:    fmt.Errorf("password authentication failed: %s: %w", "FAKEpwSecret", sentinel),
+			dsn:    "postgres://alice:FAKEpwSecret@db.example.test/appdb?sslpassword=FAKEkey@tailpart",
+			absent: []string{"FAKEpwSecret"},
+		},
+		{
+			name:   "query password with a raw semicolon",
+			err:    fmt.Errorf("bad option %s: %w", "FAKEab;FAKEcdTail", sentinel),
+			dsn:    "postgres://db.example.test/appdb?password=FAKEab;FAKEcdTail",
+			absent: []string{"FAKEab", "FAKEcdTail"},
+		},
+		{
+			name:   "secret key name outside the exact list",
+			err:    fmt.Errorf("bad passphrase %s: %w", "FAKEphrase", sentinel),
+			dsn:    "postgres://db.example.test/appdb?passphrase=FAKEphrase",
+			absent: []string{"FAKEphrase"},
+		},
+		{
+			name:   "ADO.NET style DSN",
+			err:    fmt.Errorf("login failed: %q: %w", "FAKEadoSecret", sentinel),
+			dsn:    "server=db.example.test;user id=alice;password=FAKEadoSecret;database=app",
+			absent: []string{"FAKEadoSecret"},
+		},
+		{
+			name:   "ODBC style DSN",
+			err:    fmt.Errorf("login failed: %s: %w", "FAKEodbcSecret", sentinel),
+			dsn:    "Server=db.example.test;Uid=alice;Pwd=FAKEodbcSecret;",
+			absent: []string{"FAKEodbcSecret"},
+		},
+		{
+			name:   "key/value DSN that does not tokenize",
+			err:    fmt.Errorf(`missing "=" after %q in connection info string": %w`, "FAKEtail", sentinel),
+			dsn:    "host=db.example.test password=FAKEhead FAKEtail dbname=appdb",
+			absent: []string{"FAKEtail"},
+		},
+		{
 			name:      "message without the DSN is unchanged",
 			err:       fmt.Errorf("connection refused: %w", sentinel),
 			dsn:       "postgres://alice:FAKEpwSecret@db.example.test/appdb",
