@@ -16,8 +16,10 @@ func TestRedactUrl(t *testing.T) {
 		expectPattern string
 	}{
 		{
+			// A single word can be a connection string that holds only a
+			// password, so it is not shown.
 			inputDsn:      "qwerty",
-			expectPattern: `^//u---r:[0-9a-f]{8}@qwerty$`,
+			expectPattern: `^<unparsable dsn redacted>$`,
 		},
 		{
 			inputDsn:      "mysql://u:p@amazon.rds.com:5432/contacts",

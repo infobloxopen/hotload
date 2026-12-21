@@ -3,6 +3,7 @@ package hotload
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"net/url"
 	"sync"
@@ -298,13 +299,15 @@ func mergeConnStringOptions(dsn string, options map[string]string) (string, erro
 	if len(options) == 0 {
 		return dsn, nil
 	}
+	// The errors leave out the parse error: it quotes the connection
+	// string, which can hold a password.
 	u, err := url.ParseRequestURI(dsn)
 	if err != nil {
-		return "", fmt.Errorf("unable to parse connection string when specifying extra driver options: %v", err)
+		return "", errors.New("unable to parse connection string as a URL when specifying extra driver options")
 	}
 	values, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return "", fmt.Errorf("unable to parse query options in connection string when specifying extra driver options: %v", err)
+		return "", errors.New("unable to parse query options in connection string when specifying extra driver options")
 	}
 	for k, v := range options {
 		values.Set(k, v)
