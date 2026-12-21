@@ -50,6 +50,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -374,13 +375,15 @@ func mergeConnStringOptions(dsn string, options map[string]string) (string, erro
 	if len(options) == 0 {
 		return dsn, nil
 	}
+	// The parse errors quote the connection string (and parts of its
+	// password), so they are not included in the returned error.
 	u, err := url.ParseRequestURI(dsn)
 	if err != nil {
-		return "", fmt.Errorf("unable to parse connection string when specifying extra driver options: %v", err)
+		return "", errors.New("unable to parse connection string when specifying extra driver options")
 	}
 	values, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return "", fmt.Errorf("unable to parse query options in connection string when specifying extra driver options: %v", err)
+		return "", errors.New("unable to parse query options in connection string when specifying extra driver options")
 	}
 	for k, v := range options {
 		values.Set(k, v)
@@ -399,7 +402,8 @@ func (cg *chanGroup) Open() (driver.Conn, error) {
 	redactDsn := internal.RedactUrl(dsn)
 	conn, err := cg.sqlDriver.driver.Open(dsn)
 	if err != nil {
-		return conn, err
+		// Some drivers quote the connection string in their errors.
+		return conn, internal.RedactError(err, dsn)
 	}
 
 	manConn := newManagedConn(cg.ctx, dsn, redactDsn, conn, cg.removeMgdConn)
@@ -434,7 +438,7 @@ func (cg *chanGroup) parseUrlValues(vs url.Values) {
 func (h *hdriver) Open(name string) (driver.Conn, error) {
 	uri, err := url.Parse(name)
 	if err != nil {
-		return nil, err
+		return nil, internal.RedactError(err, name)
 	}
 	mu.Lock()
 	defer mu.Unlock()
