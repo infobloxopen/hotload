@@ -189,8 +189,8 @@ func TestRedactUrlKeyValueForm(t *testing.T) {
 		{
 			name:   "sslpassword",
 			input:  "host=db.example.test sslkey=/certs/client.key sslpassword=FAKEsslSecret dbname=appdb",
-			absent: []string{"FAKEsslSecret"},
-			keep:   []string{"host=db.example.test", "sslkey=/certs/client.key", "dbname=appdb"},
+			absent: []string{"FAKEsslSecret", "/certs/client.key"},
+			keep:   []string{"host=db.example.test", "sslkey=", "dbname=appdb"},
 		},
 		{
 			name:   "secret and token keys",

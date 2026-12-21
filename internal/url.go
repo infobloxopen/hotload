@@ -47,7 +47,7 @@ var (
 //   - URL form ("postgres://user:pass@host:5432/db?sslmode=disable"):
 //     the user becomes its first and last character around "---", the
 //     password becomes a random token, and sensitive query parameters
-//     (see isSecretKey) get a random token.
+//     (see valueSecret) get a random token.
 //   - Key/value form ("host=h port=5432 user=u password=p dbname=d"),
 //     with single-quoted values and backslash escapes: the user and the
 //     sensitive values are redacted the same way; other pairs are kept.
@@ -55,7 +55,10 @@ var (
 //     separated by ";", as in "server=h;password=p") does not tokenize.
 //
 // In both forms, a value that holds its own sensitive "key=value" pair
-// (for example options='-c password=p') is redacted too.
+// (for example options='-c password=p') is redacted too. TLS key material
+// is a secret: the value of sslkey, a value with PEM text under any key,
+// and the values of sslcert and sslrootcert when the "sslinline"
+// parameter is present.
 //
 // RedactUrl fails closed: when it cannot classify or tokenize the input,
 // it returns UnparsableRedacted (with the URL scheme, if one is known)
@@ -97,18 +100,35 @@ func redactSecret(secret string) string {
 
 // secretKeyParts are the parts of a parameter or key name that mark its
 // value as a secret ("password", "db_password", "passphrase", "Pwd",
-// "privateKey", "client_secret", "api_token", "credentials", ...).
-var secretKeyParts = []string{"pass", "pwd", "secret", "token", "key", "credential"}
+// "privateKey", "sslkey", "client_secret", "api_token", "credentials",
+// "X-Amz-Signature", ...).
+var secretKeyParts = []string{"pass", "pwd", "secret", "token", "key", "credential", "signature"}
+
+// secretKeyNames are short names that mark a value as a secret only as a
+// whole name, because as a part they also match ordinary names (for
+// example "auth" in "authority").
+var secretKeyNames = []string{"pw", "sig", "auth"}
+
+// normalizeKey makes a parameter name lower case and removes "_" and "-".
+func normalizeKey(key string) string {
+	return strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(key))
+}
 
 // isSecretKey reports whether the value of a parameter or key must not be
 // logged. It matches parts of the name, so that it also catches names that
-// it does not know. Only the exact libpq names "passfile" and "sslkey",
-// whose values are file paths, are kept.
+// it does not know. The match ignores case, "_" and "-". Only the exact
+// libpq name "passfile", whose value is a file path, is kept. The client
+// key parameter "sslkey" is secret: its value can be a file path or, with
+// "sslinline", the private key itself.
 func isSecretKey(key string) bool {
-	k := strings.ToLower(key)
-	switch k {
-	case "passfile", "sslkey":
+	if strings.ToLower(key) == "passfile" {
 		return false
+	}
+	k := normalizeKey(key)
+	for _, n := range secretKeyNames {
+		if k == n {
+			return true
+		}
 	}
 	for _, p := range secretKeyParts {
 		if strings.Contains(k, p) {
@@ -116,6 +136,36 @@ func isSecretKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// isInlineFlag reports whether key is the "sslinline" parameter. With this
+// parameter, with any value, some drivers read sslcert, sslkey and
+// sslrootcert as PEM text, not as file paths.
+func isInlineFlag(key string) bool {
+	return normalizeKey(key) == "sslinline"
+}
+
+// valueSecret reports whether the value of a parameter can be a secret:
+// the key is secret (see isSecretKey), the value holds PEM text, or the
+// key names a certificate and inline is true (see isInlineFlag).
+func valueSecret(key, value string, inline bool) bool {
+	if isSecretKey(key) || looksLikePEM(value) {
+		return true
+	}
+	if inline {
+		switch normalizeKey(key) {
+		case "sslcert", "sslrootcert":
+			return true
+		}
+	}
+	return false
+}
+
+// looksLikePEM reports whether s holds a PEM boundary line, such as
+// "-----BEGIN PRIVATE KEY-----". A value with PEM text is a key or a
+// certificate, not a file path.
+func looksLikePEM(s string) bool {
+	return strings.Contains(strings.ToUpper(s), "-----BEGIN")
 }
 
 // unescapeOrRaw decodes percent escapes, or returns the input unchanged
@@ -242,9 +292,33 @@ type querySeg struct {
 	sep    byte   // the separator after the parameter, 0 at the end
 }
 
-// secret reports whether the value of the parameter must not be logged.
+// secret reports whether the key of the parameter marks its value as a
+// secret. It does not look at the value: splitQuery uses it to find where
+// the value ends.
 func (s querySeg) secret() bool {
 	return s.hasVal && (isSecretKey(s.key) || isSecretKey(s.rawKey))
+}
+
+// secretValue reports whether the value of the parameter must not be
+// logged: the key is secret, or the value is secret by the rules of
+// valueSecret (decoded or raw). inline tells if the query has the
+// "sslinline" parameter (see hasInlineFlag).
+func (s querySeg) secretValue(inline bool) bool {
+	if !s.hasVal {
+		return false
+	}
+	return s.secret() || valueSecret(s.key, queryValue(s.rawVal), inline) || looksLikePEM(s.rawVal)
+}
+
+// hasInlineFlag reports whether a query has the "sslinline" parameter,
+// with any value. A key that does not decode counts as the flag.
+func hasInlineFlag(segs []querySeg) bool {
+	for _, s := range segs {
+		if s.keyErr || isInlineFlag(s.key) || isInlineFlag(s.rawKey) {
+			return true
+		}
+	}
+	return false
 }
 
 // splitQuery splits a raw query at "&" and ";". The value of a sensitive
@@ -302,7 +376,9 @@ func queryValue(raw string) string {
 // re-encode the values that it keeps.
 func redactQuery(rawQuery string) (string, bool) {
 	var b strings.Builder
-	for _, s := range splitQuery(rawQuery) {
+	segs := splitQuery(rawQuery)
+	inline := hasInlineFlag(segs)
+	for _, s := range segs {
 		b.WriteString(s.rawKey)
 		if s.hasVal {
 			if s.keyErr {
@@ -310,7 +386,7 @@ func redactQuery(rawQuery string) (string, bool) {
 			}
 			b.WriteByte('=')
 			switch {
-			case s.secret():
+			case s.secretValue(inline):
 				b.WriteString(url.QueryEscape(redactSecret(queryValue(s.rawVal))))
 			case strings.EqualFold(s.key, "user"):
 				b.WriteString(url.QueryEscape(redactUser(queryValue(s.rawVal))))
@@ -436,15 +512,28 @@ func tokenizeKeyValue(s string) ([]kvPair, bool) {
 	return pairs, len(pairs) > 0
 }
 
+// kvHasInlineFlag reports whether a key/value connection string has the
+// "sslinline" parameter, with any value (see isInlineFlag).
+func kvHasInlineFlag(pairs []kvPair) bool {
+	for _, p := range pairs {
+		if isInlineFlag(p.key) {
+			return true
+		}
+	}
+	return false
+}
+
 // redactKeyValue replaces the values of the user and of the sensitive
-// keys. It copies all other bytes of the input as they are.
+// keys (see valueSecret). It copies all other bytes of the input as they
+// are.
 func redactKeyValue(s string, pairs []kvPair) string {
 	var b strings.Builder
 	last := 0
+	inline := kvHasInlineFlag(pairs)
 	for _, p := range pairs {
 		var repl string
 		switch {
-		case isSecretKey(p.key):
+		case valueSecret(p.key, p.value, inline):
 			repl = redactSecret(p.value)
 		case strings.EqualFold(p.key, "user"):
 			repl = redactUser(p.value)
@@ -503,6 +592,15 @@ func secretsOf(dsn string) []string {
 		}
 	}
 
+	// addValue adds a secret value, raw and decoded. A value with PEM text
+	// also adds each of its lines, because a message can quote one line.
+	addValue := func(raw, decoded string) {
+		add(raw, decoded)
+		if looksLikePEM(decoded) {
+			add(strings.FieldsFunc(decoded, func(r rune) bool { return r == '\n' || r == '\r' })...)
+		}
+	}
+
 	userinfoPassword := func(userinfo string) {
 		if colon := strings.Index(userinfo, ":"); colon >= 0 {
 			raw := userinfo[colon+1:]
@@ -514,12 +612,14 @@ func secretsOf(dsn string) []string {
 		if !ok {
 			return
 		}
-		for _, s := range splitQuery(query) {
-			if !s.secret() {
+		segs := splitQuery(query)
+		inline := hasInlineFlag(segs)
+		for _, s := range segs {
+			if !s.secretValue(inline) {
 				add(looseSecrets(queryValue(s.rawVal))...)
 				continue
 			}
-			add(s.rawVal, queryValue(s.rawVal))
+			addValue(s.rawVal, queryValue(s.rawVal))
 			if semi := strings.IndexByte(s.rawVal, ';'); semi >= 0 {
 				// A parser that splits at ";" reads only this part.
 				add(s.rawVal[:semi], queryValue(s.rawVal[:semi]))
@@ -543,9 +643,10 @@ func secretsOf(dsn string) []string {
 		}
 		querySecrets(rest)
 	} else if pairs, ok := tokenizeKeyValue(dsn); ok {
+		inline := kvHasInlineFlag(pairs)
 		for _, p := range pairs {
-			if isSecretKey(p.key) {
-				add(dsn[p.valStart:p.valEnd], p.value)
+			if valueSecret(p.key, p.value, inline) {
+				addValue(dsn[p.valStart:p.valEnd], p.value)
 			} else {
 				add(looseSecrets(p.value)...)
 			}
