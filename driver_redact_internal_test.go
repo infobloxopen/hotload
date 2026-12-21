@@ -185,6 +185,9 @@ func TestChanGroupOpenLibPQDialErrorHasNoSecret(t *testing.T) {
 		{"at and slash in the password", "postgres://alice:FAKEhead@FAKEmid/tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
 		{"at, hash and a port", "postgres://alice:Spring@FAKE2026#x@db.example.test:5432/appdb?sslmode=disable", nil, []string{"FAKE2026"}},
 		{"at, port and hash in the password", "postgres://alice:FAKEhead@FAKEmid:5432#tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
+		// The driver options make chanGroup.Open encode the query again:
+		// the "@" becomes "%40", and the merged DSN has no userinfo.
+		{"driver options and a colon in the password", "postgres://alice:FAKEpw:/x?y=@db.example.test/appdb", map[string]string{"application_name": "x"}, []string{"FAKEpw"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

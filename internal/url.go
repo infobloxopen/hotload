@@ -769,55 +769,79 @@ type redactedError struct {
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
 
-// RedactError returns err unchanged if its message does not contain the
-// connection string dsn or one of its secrets. Otherwise it returns an
-// error with the same chain (errors.Is, errors.As) and a message in which
-// dsn is replaced by RedactUrl(dsn) and each secret by "---". It also
-// finds dsn and each secret in the form that %q or %+q gives them.
+// RedactError returns err unchanged if its message does not contain one of
+// the connection strings dsns or one of their secrets. Otherwise it returns
+// an error with the same chain (errors.Is, errors.As) and a message in
+// which each connection string is replaced by its RedactUrl form and each
+// secret by "---". It also finds each connection string and each secret in
+// the form that %q or %+q gives them.
 //
-// A *url.Error for dsn can also quote parts of the input in its inner
-// error (for example `invalid port ":12" after host`). Such an inner
+// Give each form of the connection string that a driver can see, for
+// example the value as it was read and the value with the driver options
+// added. The secrets of all of them are replaced in one pass, the longest
+// first.
+//
+// A *url.Error for one of dsns can also quote parts of the input in its
+// inner error (for example `invalid port ":12" after host`). Such an inner
 // message is replaced as a whole; one without quotes is kept.
-func RedactError(err error, dsn string) error {
+func RedactError(err error, dsns ...string) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
 	changed := false
+	dsns = uniqueStrings(dsns)
 
 	var uerr *url.Error
-	if dsn != "" && errors.As(err, &uerr) && urlErrorIsFor(uerr.URL, dsn) {
-		reason := "invalid connection string"
-		if uerr.Err != nil && !strings.Contains(uerr.Err.Error(), `"`) {
-			// A reason without a quoted part of the input (for example
-			// "missing protocol scheme") is safe to keep.
-			reason = uerr.Err.Error()
+	if errors.As(err, &uerr) {
+		for _, dsn := range dsns {
+			if dsn == "" || !urlErrorIsFor(uerr.URL, dsn) {
+				continue
+			}
+			reason := "invalid connection string"
+			if uerr.Err != nil && !strings.Contains(uerr.Err.Error(), `"`) {
+				// A reason without a quoted part of the input (for
+				// example "missing protocol scheme") is safe to keep.
+				reason = uerr.Err.Error()
+			}
+			msg = uerr.Op + " " + RedactUrl(dsn) + ": " + reason
+			changed = true
+			break
 		}
-		msg = uerr.Op + " " + RedactUrl(dsn) + ": " + reason
-		changed = true
 	}
-	// The whole DSN first, in each form, so that a secret that is replaced
-	// first does not hide the rest of the DSN.
-	if len(dsn) >= minSecretLen {
+	// The whole DSNs first, the longest first and in each form, so that a
+	// secret that is replaced first does not hide the rest of a DSN.
+	type dsnForm struct{ form, repl string }
+	var whole []dsnForm
+	for _, dsn := range dsns {
+		if len(dsn) < minSecretLen {
+			continue
+		}
 		redacted := RedactUrl(dsn)
 		for i, q := range quotedForms(dsn) {
-			if strings.Contains(msg, q) {
-				repl := redacted
-				if i > 0 {
-					// Keep the message well formed inside its quotes.
-					repl = strings.Trim(strconv.QuoteToASCII(redacted), `"`)
-				}
-				msg = strings.ReplaceAll(msg, q, repl)
-				changed = true
+			repl := redacted
+			if i > 0 {
+				// Keep the message well formed inside its quotes.
+				repl = strings.Trim(strconv.QuoteToASCII(redacted), `"`)
 			}
+			whole = append(whole, dsnForm{q, repl})
 		}
 	}
-	// Then each secret, the longest first, so that a short secret that is a
-	// part of a longer one does not hide the rest of it.
+	sort.SliceStable(whole, func(i, j int) bool { return len(whole[i].form) > len(whole[j].form) })
+	for _, w := range whole {
+		if strings.Contains(msg, w.form) {
+			msg = strings.ReplaceAll(msg, w.form, w.repl)
+			changed = true
+		}
+	}
+	// Then the secrets of all DSNs, the longest first, so that a short
+	// secret that is a part of a longer one does not hide the rest of it.
 	var forms []string
-	for _, s := range secretsOf(dsn) {
-		if len(s) >= minSecretLen {
-			forms = append(forms, quotedForms(s)...)
+	for _, dsn := range dsns {
+		for _, s := range secretsOf(dsn) {
+			if len(s) >= minSecretLen {
+				forms = append(forms, quotedForms(s)...)
+			}
 		}
 	}
 	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
@@ -831,6 +855,19 @@ func RedactError(err error, dsn string) error {
 		return err
 	}
 	return &redactedError{msg: msg, err: err}
+}
+
+// uniqueStrings returns ss without the repeated values, in the same order.
+func uniqueStrings(ss []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(ss))
+	for _, s := range ss {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // urlErrorIsFor reports whether a *url.Error with the URL u is for the

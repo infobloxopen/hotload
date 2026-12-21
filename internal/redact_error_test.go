@@ -213,6 +213,18 @@ func TestRedactError(t *testing.T) {
 		})
 	}
 
+	// The secrets of each DSN are found: here the "@" of the first DSN is
+	// encoded in the second one, which then has no userinfo.
+	merged := "postgres://alice:FAKEpw:/x?application_name=x&y=%40db.example.test%2Fappdb"
+	raw := "postgres://alice:FAKEpw:/x?y=@db.example.test/appdb"
+	got := RedactError(fmt.Errorf("dial tcp: lookup %s: no such host: %w", "alice:FAKEpw:", sentinel), merged, raw)
+	if strings.Contains(got.Error(), "FAKEpw") {
+		t.Errorf("RedactError(merged, raw) = %q: contains secret %q", got.Error(), "FAKEpw")
+	}
+	if !errors.Is(got, sentinel) {
+		t.Errorf("RedactError(merged, raw) lost the error chain")
+	}
+
 	if RedactError(nil, "postgres://alice:FAKEpwSecret@db.example.test/appdb") != nil {
 		t.Errorf("RedactError(nil) is not nil")
 	}

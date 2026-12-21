@@ -402,8 +402,10 @@ func (cg *chanGroup) Open() (driver.Conn, error) {
 	redactDsn := internal.RedactUrl(dsn)
 	conn, err := cg.sqlDriver.driver.Open(dsn)
 	if err != nil {
-		// Some drivers quote the connection string in their errors.
-		return conn, internal.RedactError(err, dsn)
+		// Some drivers quote the connection string in their errors. The
+		// driver options change the DSN (the query is encoded again), so
+		// the secrets of both forms are redacted.
+		return conn, internal.RedactError(err, dsn, cg.value)
 	}
 
 	manConn := newManagedConn(cg.ctx, dsn, redactDsn, conn, cg.removeMgdConn)
