@@ -98,6 +98,12 @@ func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
 		// Each part between the two "?" is shorter than minSecretLen; the
 		// encoded key holds them joined: "ab%3Fcd".
 		{"driver options and two question marks in the password", "postgres://alice:?ab?cd&x@db.example.test:5432/appdb?sslmode=disable", options, []string{"ab%3Fcd"}},
+		// url.Values.Encode encodes each key as a whole, with "+" for a
+		// space, and url.URL.String encodes the path.
+		{"driver options and a plus sign after an ampersand in the password", "postgres://alice:?ab&+cdE@db.example.test/appdb", options, []string{"+cdE"}},
+		{"driver options and an at sign after a question mark in the password", "postgres://alice:?P@$<H+7!}_C*@db.example.test/appdb", options, []string{"P%40"}},
+		{"driver options, two question marks and a long word in the password", "postgres://alice:?FKX?M+longword9@db.example.test/appdb", options, []string{"FKX%3F"}},
+		{"driver options and a path in the password", "postgres://alice:/FK<x,y>pw?x@db.example.test/appdb", options, []string{"FK%3C", "%3Epw"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

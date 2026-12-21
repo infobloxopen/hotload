@@ -697,18 +697,22 @@ func secretsOf(dsn string) []string {
 // port and the hosts of a list. The password is split as it is and after
 // each of the two decodings (a "+" is a space in a query).
 //
-// Each part is returned as it is, after each decoding, and in the form
-// that url.QueryEscape gives it. The driver options make chanGroup.Open
-// encode the query again (url.Values.Encode): a part of the password that
+// Each part is returned as it is, after each decoding, and in the forms
+// that url.QueryEscape and the path encoding of url.URL.String give it.
+// The driver options make chanGroup.Open encode the URL again
+// (url.Values.Encode and url.URL.String): a part of the password that
 // url.ParseRequestURI reads as a query key then has "%21" for "!" and
-// "%40" for "@". The merged DSN then has no userinfo, so its RedactUrl
-// form keeps that key.
+// "%40" for "@", and a part that it reads as the path has "%28" for "(".
+// The merged DSN then has no userinfo, so its RedactUrl form keeps that
+// key or path.
 func passwordPieces(raw string) []string {
 	fieldSep := func(r rune) bool { return strings.ContainsRune("@/?#", r) }
 	wordSep := func(r rune) bool { return strings.ContainsRune("@/?#&=;+", r) || unicode.IsSpace(r) }
 	requestWordSep := func(r rune) bool { return strings.ContainsRune("?&=+", r) || unicode.IsSpace(r) }
 	queryWordSep := func(r rune) bool { return strings.ContainsRune("#&=+", r) || unicode.IsSpace(r) }
 	requestQueryWordSep := func(r rune) bool { return strings.ContainsRune("&=+", r) || unicode.IsSpace(r) }
+	queryKeySep := func(r rune) bool { return strings.ContainsRune("#&=", r) }
+	requestQueryKeySep := func(r rune) bool { return strings.ContainsRune("&=", r) }
 	hostSep := func(r rune) bool { return r == ':' || r == ',' }
 	var out []string
 	split := func(s string, seps ...func(rune) bool) {
@@ -716,7 +720,7 @@ func passwordPieces(raw string) []string {
 			for _, sep := range seps {
 				for _, p := range strings.FieldsFunc(v, sep) {
 					for _, f := range []string{p, unescapeOrRaw(p), queryValue(p)} {
-						out = append(out, f, url.QueryEscape(f))
+						out = append(out, f, url.QueryEscape(f), (&url.URL{Path: f}).EscapedPath())
 					}
 					out = append(out, strings.FieldsFunc(p, hostSep)...)
 				}
@@ -728,9 +732,12 @@ func passwordPieces(raw string) []string {
 	// "/" and "@" are bytes of a key or a value, so a key can join the
 	// parts around a later "?" (missing "=" after "ab?cd"). The text after
 	// the first "?" is split where a query word ends: at "#&=+" and
-	// whitespace, and at "&=+" and whitespace for url.ParseRequestURI.
+	// whitespace, and at "&=+" and whitespace for url.ParseRequestURI. It
+	// is also split where a query key or value ends ("#&=", and "&=" for
+	// url.ParseRequestURI), because url.Values.Encode encodes each key and
+	// value as a whole, with "+" for a space.
 	if q := strings.IndexByte(raw, '?'); q >= 0 {
-		split(raw[q+1:], queryWordSep, requestQueryWordSep)
+		split(raw[q+1:], queryWordSep, requestQueryWordSep, queryKeySep, requestQueryKeySep)
 	}
 	return out
 }
