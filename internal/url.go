@@ -130,13 +130,15 @@ func redactURLForm(scheme, rest string) string {
 }
 
 // queryDecodes reports whether each key and each value of a raw query
-// decodes. Pairs are separated by "&" or ";". A bad escape can be part of
-// a password with a raw "&" or "=", so the query cannot be split safely.
+// decodes, and whether each key is a parameter name (not empty). Pairs
+// are separated by "&" or ";". A bad escape, or a key of another shape,
+// can be part of a password with a raw "&" or "=", so the query cannot be
+// split safely.
 func queryDecodes(rawQuery string) bool {
 	for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
 		key, value, _ := strings.Cut(part, "=")
 		k, err := url.QueryUnescape(key)
-		if err != nil || (k != "" && !queryKeyRe.MatchString(k)) {
+		if err != nil || !queryKeyRe.MatchString(k) {
 			return false
 		}
 		if _, err := url.QueryUnescape(value); err != nil {

@@ -420,6 +420,12 @@ func TestRedactUrlAmbiguousText(t *testing.T) {
 			keep:    []string{"postgres://" + placeholder},
 		},
 		{
+			name:    "query password with raw ampersand and empty key",
+			in:      "postgres://db.example.test/appdb?password=FAKEaa&=c2NuXY$ZZ",
+			secrets: []string{"FAKEaa", "c2NuXY", "db.example.test"},
+			keep:    []string{"postgres://" + placeholder},
+		},
+		{
 			name:    "query key with space stays",
 			in:      "sqlserver://app:FAKEpw@db.example.test?app+name=svc&database=appdb",
 			secrets: []string{"FAKEpw"},
