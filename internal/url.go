@@ -614,6 +614,7 @@ func secretsOf(dsn string) []string {
 				// (for example `invalid port ":part" after host`).
 				add(raw[:end], unescapeOrRaw(raw[:end]))
 			}
+			add(passwordPieces(raw)...)
 		}
 	}
 	querySecrets := func(rest string) {
@@ -662,6 +663,29 @@ func secretsOf(dsn string) []string {
 		}
 	}
 	add(looseSecrets(dsn)...)
+	return out
+}
+
+// passwordPieces returns the parts of a raw URL password that a driver can
+// read as other parts of the URL, and so quote in an error. url.Parse ends
+// the userinfo at the last "@" before the first "/", "?" or "#". When the
+// password holds a raw "@", "/", "?" or "#", url.Parse can read a part of
+// it as the host (lib/pq dials it: "lookup part: no such host"), the path,
+// or the keys and values of the query (lib/pq copies a key into its
+// key/value string: missing "=" after "part"). The parts are split at
+// "@/?#&=;+", at whitespace, and also at ":" and ",", which separate a
+// host from its port and the hosts of a list. The password is split as it
+// is and after each of the two decodings (a "+" is a space in a query).
+func passwordPieces(raw string) []string {
+	sep := func(r rune) bool { return strings.ContainsRune("@/?#&=;+", r) || unicode.IsSpace(r) }
+	hostSep := func(r rune) bool { return r == ':' || r == ',' }
+	var out []string
+	for _, v := range []string{raw, unescapeOrRaw(raw), queryValue(raw)} {
+		for _, p := range strings.FieldsFunc(v, sep) {
+			out = append(out, p, unescapeOrRaw(p), queryValue(p))
+			out = append(out, strings.FieldsFunc(p, hostSep)...)
+		}
+	}
 	return out
 }
 

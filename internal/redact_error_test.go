@@ -150,6 +150,28 @@ func TestRedactError(t *testing.T) {
 			absent: []string{"b'cd"},
 		},
 		{
+			// url.Parse reads the text between the "@" and the "#" as the
+			// host, and the driver quotes the host when it dials.
+			name:   "message quotes the part of the password after an at sign",
+			err:    fmt.Errorf("dial tcp: lookup %s: no such host: %w", "FAKEmid", sentinel),
+			dsn:    "postgres://alice:FAKEhead@FAKEmid#tail@db.example.test/appdb",
+			absent: []string{"FAKEmid"},
+		},
+		{
+			name:   "message quotes the host part of the password without its port",
+			err:    fmt.Errorf("dial tcp: lookup %s: no such host: %w", "FAKEmid", sentinel),
+			dsn:    "postgres://alice:FAKEhead@FAKEmid:5432#tail@db.example.test/appdb",
+			absent: []string{"FAKEmid"},
+		},
+		{
+			// url.Parse reads the text after the "?" as the query, and the
+			// driver quotes the first word of a key ("+" is a space).
+			name:   "message quotes a word of the password after a question mark",
+			err:    fmt.Errorf(`missing "=" after %q in connection info string"`, "FAKEb"),
+			dsn:    "postgres://alice:2024?FAKEb+c=d@db.example.test/appdb",
+			absent: []string{"FAKEb"},
+		},
+		{
 			name:      "message without the DSN is unchanged",
 			err:       fmt.Errorf("connection refused: %w", sentinel),
 			dsn:       "postgres://alice:FAKEpwSecret@db.example.test/appdb",

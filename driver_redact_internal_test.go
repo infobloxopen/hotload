@@ -5,9 +5,11 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lib/pq"
 )
@@ -110,6 +112,12 @@ func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
 
 // openWithDriver opens dsn through a chanGroup with the driver d.
 func openWithDriver(d driver.Driver, dsn string) (driver.Conn, error) {
+	return openWithDriverOptions(d, dsn, nil)
+}
+
+// openWithDriverOptions opens dsn through a chanGroup with the driver d
+// and the driver options options.
+func openWithDriverOptions(d driver.Driver, dsn string, options map[string]string) (driver.Conn, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cg := &chanGroup{
@@ -118,9 +126,76 @@ func openWithDriver(d driver.Driver, dsn string) (driver.Conn, error) {
 		parentCtx: ctx,
 		ctx:       ctx,
 		cancel:    cancel,
-		sqlDriver: &driverInstance{driver: d},
+		sqlDriver: &driverInstance{driver: d, options: options},
 	}
 	return cg.Open()
+}
+
+var errNoDNS = errors.New("no name resolution in this test")
+
+// noDNSDialer dials with a resolver that always fails. A host name then
+// fails in the lookup, and the error of the net package quotes it. No
+// DNS query is sent.
+type noDNSDialer struct{}
+
+func (noDNSDialer) dialer() *net.Dialer {
+	return &net.Dialer{Resolver: &net.Resolver{
+		PreferGo: true,
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errNoDNS
+		},
+	}}
+}
+
+func (d noDNSDialer) Dial(network, address string) (net.Conn, error) {
+	return d.dialer().Dial(network, address)
+}
+
+func (d noDNSDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.DialContext(ctx, network, address)
+}
+
+func (d noDNSDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d.dialer().DialContext(ctx, network, address)
+}
+
+// noDNSDriver opens a connection with lib/pq, as pq.Driver does, through
+// noDNSDialer.
+type noDNSDriver struct{}
+
+func (noDNSDriver) Open(name string) (driver.Conn, error) {
+	return pq.DialOpen(noDNSDialer{}, name)
+}
+
+// TestChanGroupOpenLibPQDialErrorHasNoSecret uses the real lib/pq driver.
+// url.Parse reads the text between a raw "@" in the password and the next
+// "/", "?" or "#" as the host. lib/pq dials that host, and the lookup error
+// quotes it.
+func TestChanGroupOpenLibPQDialErrorHasNoSecret(t *testing.T) {
+	cases := []struct {
+		name    string
+		dsn     string
+		options map[string]string
+		secrets []string
+	}{
+		{"at and hash in the password", "postgres://alice:FAKEhead@FAKEmid#tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
+		{"at and question mark in the password", "postgres://alice:FAKEhead@FAKEmid?tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
+		{"at and slash in the password", "postgres://alice:FAKEhead@FAKEmid/tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
+		{"at, hash and a port", "postgres://alice:Spring@FAKE2026#x@db.example.test:5432/appdb?sslmode=disable", nil, []string{"FAKE2026"}},
+		{"at, port and hash in the password", "postgres://alice:FAKEhead@FAKEmid:5432#tail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := openWithDriverOptions(noDNSDriver{}, tc.dsn, tc.options)
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) {
+				t.Fatalf("chanGroup.Open: expected a lookup error, got %v", err)
+			}
+			assertNoSecret(t, "chanGroup.Open", err, tc.secrets...)
+		})
+	}
 }
 
 // TestChanGroupOpenLibPQErrorHasNoSecret uses the real lib/pq driver. Each
@@ -135,10 +210,19 @@ func TestChanGroupOpenLibPQErrorHasNoSecret(t *testing.T) {
 		{"url form with a bad escape in the password", "postgres://alice:FAKEhead%zzFAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail", "%zz"}},
 		// lib/pq quotes the word after the space: missing "=" after "b'c\\d".
 		{"key/value form with a space in the password", `host=db.example.test password=FAKEa b'c\d dbname=appdb`, []string{"FAKEa", "b'c"}},
+		// url.Parse reads the text after a raw "?" in the password as the
+		// query. lib/pq copies each query key, with "+" read as a space,
+		// and quotes the first word of the key: missing "=" after "FAKEb".
+		{"url form with a port-like part and a question mark in the password", "postgres://alice:2024?FAKEb+c=d@db.example.test/appdb", []string{"FAKEb"}},
+		{"url form with a question mark at the start of the password", "postgres://alice:?FAKEb+FAKEc=@db.example.test/appdb", []string{"FAKEb", "FAKEc"}},
+		{"url form with an at sign and a question mark in the password", "postgres://alice:@x?FAKEb+c=d@db.example.test/appdb", []string{"FAKEb"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := openWithDriver(&pq.Driver{}, tc.dsn)
+			if err == nil || !strings.Contains(err.Error(), "connection info string") && !strings.Contains(err.Error(), "invalid connection string") {
+				t.Fatalf("chanGroup.Open: expected a parse error of lib/pq, got %v", err)
+			}
 			assertNoSecret(t, "chanGroup.Open", err, tc.secrets...)
 		})
 	}
