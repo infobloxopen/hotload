@@ -686,6 +686,13 @@ func secretsOf(dsn string) []string {
 // Each part is also split at ":" and ",", which separate a host from its
 // port and the hosts of a list. The password is split as it is and after
 // each of the two decodings (a "+" is a space in a query).
+//
+// Each part is returned as it is, after each decoding, and in the form
+// that url.QueryEscape gives it. The driver options make chanGroup.Open
+// encode the query again (url.Values.Encode): a part of the password that
+// url.ParseRequestURI reads as a query key then has "%21" for "!" and
+// "%40" for "@". The merged DSN then has no userinfo, so its RedactUrl
+// form keeps that key.
 func passwordPieces(raw string) []string {
 	fieldSep := func(r rune) bool { return strings.ContainsRune("@/?#", r) }
 	wordSep := func(r rune) bool { return strings.ContainsRune("@/?#&=;+", r) || unicode.IsSpace(r) }
@@ -695,7 +702,9 @@ func passwordPieces(raw string) []string {
 	for _, v := range []string{raw, unescapeOrRaw(raw), queryValue(raw)} {
 		for _, sep := range []func(rune) bool{fieldSep, wordSep, requestWordSep} {
 			for _, p := range strings.FieldsFunc(v, sep) {
-				out = append(out, p, unescapeOrRaw(p), queryValue(p))
+				for _, f := range []string{p, unescapeOrRaw(p), queryValue(p)} {
+					out = append(out, f, url.QueryEscape(f))
+				}
 				out = append(out, strings.FieldsFunc(p, hostSep)...)
 			}
 		}

@@ -75,22 +75,30 @@ func (quotingDriver) Open(name string) (driver.Conn, error) {
 }
 
 func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
+	options := map[string]string{"application_name": "x"}
 	cases := []struct {
 		name    string
 		dsn     string
+		options map[string]string
 		secrets []string
 	}{
-		{"url form", "postgres://alice:FAKEpwSecret@db.example.test/appdb", []string{"FAKEpwSecret"}},
-		{"key/value form", "host=db.example.test password='FAKEhead FAKEtail' dbname=appdb", []string{"FAKEhead", "FAKEtail"}},
-		{"url form that does not parse", "postgres://alice:FAKEhead%zzFAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail", "%zz"}},
+		{"url form", "postgres://alice:FAKEpwSecret@db.example.test/appdb", nil, []string{"FAKEpwSecret"}},
+		{"key/value form", "host=db.example.test password='FAKEhead FAKEtail' dbname=appdb", nil, []string{"FAKEhead", "FAKEtail"}},
+		{"url form that does not parse", "postgres://alice:FAKEhead%zzFAKEtail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEtail", "%zz"}},
 		// url.Parse cuts the fragment first, so its error quotes only the
 		// text before the "#".
-		{"url form with a hash in the password", "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail"}},
-		{"url form with a hash and a slash in the password", "postgres://alice:FAKEhead#FAKEmid/FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEmid", "FAKEtail"}},
+		{"url form with a hash in the password", "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEtail"}},
+		{"url form with a hash and a slash in the password", "postgres://alice:FAKEhead#FAKEmid/FAKEtail@db.example.test/appdb", nil, []string{"FAKEhead", "FAKEmid", "FAKEtail"}},
+		// The driver options make chanGroup.Open read the text after a raw
+		// "?" in the password as a query key and encode it again: "!"
+		// becomes "%21" and "@" becomes "%40", so the merged DSN has no
+		// userinfo and RedactUrl keeps the key.
+		{"driver options, a question mark and an exclamation mark in the password", "postgres://alice:2024?FAKEsecret!Word@db.example.test/appdb", options, []string{"FAKEsecret", "FAKEsecret%21Word"}},
+		{"driver options, a question mark and parentheses in the password", "postgres://alice:?FAKE(secret)Word@db.example.test:5432/appdb?sslmode=disable", options, []string{"FAKE%28secret", "FAKE%28secret%29Word"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := openWithDriver(quotingDriver{}, tc.dsn)
+			_, err := openWithDriverOptions(quotingDriver{}, tc.dsn, tc.options)
 			assertNoSecret(t, "chanGroup.Open", err, tc.secrets...)
 		})
 	}
