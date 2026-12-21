@@ -190,6 +190,27 @@ func TestRedactError(t *testing.T) {
 			absent: []string{`KE'wo`},
 		},
 		{
+			// A driver that reads its input rune by rune changes each byte
+			// that is not valid UTF-8 to U+FFFD; strings.ToValidUTF8 gives
+			// one U+FFFD for each run of such bytes.
+			name:   "URL DSN with escapes of bytes that are not valid UTF-8, one U+FFFD for each byte",
+			err:    fmt.Errorf("dial tcp: lookup %s: no such host: %w", "FAKE\ufffd\ufffdword", sentinel),
+			dsn:    "postgres://alice:x@FAKE%E8%E9word?y@db.example.test/appdb",
+			absent: []string{"FAKE", "word"},
+		},
+		{
+			name:   "URL DSN with escapes of bytes that are not valid UTF-8, one U+FFFD for each run",
+			err:    fmt.Errorf("dial tcp: lookup %s: no such host: %w", "FAKE\ufffdword", sentinel),
+			dsn:    "postgres://alice:x@FAKE%E8%E9word?y@db.example.test/appdb",
+			absent: []string{"FAKE", "word"},
+		},
+		{
+			name:   "URL DSN with escapes of bytes that are not valid UTF-8, quoted with %+q",
+			err:    fmt.Errorf("lookup %+q: %w", "FAKE\ufffd\ufffdword", sentinel),
+			dsn:    "postgres://alice:x@FAKE%E8%E9word?y@db.example.test/appdb",
+			absent: []string{"FAKE", "word"},
+		},
+		{
 			name:      "message without the DSN is unchanged",
 			err:       fmt.Errorf("connection refused: %w", sentinel),
 			dsn:       "postgres://alice:FAKEpwSecret@db.example.test/appdb",

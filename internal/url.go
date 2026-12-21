@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -587,10 +588,19 @@ func redactBarePath(dsn string) string {
 func secretsOf(dsn string) []string {
 	dsn = strings.TrimSpace(dsn)
 	var out []string
+	// add adds each value. A decoded value can hold a byte that is not
+	// valid UTF-8 (from an escape such as "%E8"). A driver that reads its
+	// input rune by rune, as lib/pq does, changes each such byte to
+	// U+FFFD, so the value is also added in that form, and in the form
+	// with one U+FFFD for each run of such bytes.
 	add := func(vals ...string) {
 		for _, v := range vals {
-			if v != "" {
-				out = append(out, v)
+			if v == "" {
+				continue
+			}
+			out = append(out, v)
+			if !utf8.ValidString(v) {
+				out = append(out, string([]rune(v)), strings.ToValidUTF8(v, string(utf8.RuneError)))
 			}
 		}
 	}

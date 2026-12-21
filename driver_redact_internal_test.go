@@ -201,6 +201,10 @@ func TestChanGroupOpenLibPQDialErrorHasNoSecret(t *testing.T) {
 		// The driver options make chanGroup.Open encode the query again:
 		// the "@" becomes "%40", and the merged DSN has no userinfo.
 		{"driver options and a colon in the password", "postgres://alice:FAKEpw:/x?y=@db.example.test/appdb", map[string]string{"application_name": "x"}, []string{"FAKEpw"}},
+		// lib/pq reads its key/value string rune by rune and changes each
+		// byte that is not valid UTF-8 to U+FFFD: lookup FAKE\ufffdword.
+		{"at and an escape of a byte that is not valid UTF-8", "postgres://alice:x@FAKE%E8word?y@db.example.test/appdb", nil, []string{"FAKE"}},
+		{"at and escapes of two bytes that are not valid UTF-8", "postgres://alice:x@FAKE%E8%E9word?y@db.example.test/appdb", nil, []string{"FAKE"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -242,6 +246,7 @@ func TestChanGroupOpenLibPQErrorHasNoSecret(t *testing.T) {
 		// byte of the query key: missing "=" after "ab?cd". Each part
 		// around the second "?" is shorter than minSecretLen.
 		{"url form with two question marks in the password", "postgres://alice:?ab?cd+x@db.example.test:5432/appdb?sslmode=disable", []string{"ab?cd"}},
+		{"url form with two question marks and an escape that is not valid UTF-8", "postgres://alice:?ab?c%E8d+x@db.example.test:5432/appdb?sslmode=disable", []string{"ab?c"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
