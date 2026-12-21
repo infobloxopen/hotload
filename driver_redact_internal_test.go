@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/lib/pq"
 )
 
 // These tests check that no error built from a connection string leaves
@@ -36,6 +38,7 @@ func TestMergeConnStringOptionsErrorHasNoSecret(t *testing.T) {
 		{"bad escape in password", "postgres://alice:FAKEhead%zzFAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail", "%zz"}},
 		{"bad port from raw slash", "postgres://alice:FAKEhead/FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail"}},
 		{"bad escape in query", "postgres://db.example.test/appdb?password=FAKEhead%zzFAKEtail", []string{"FAKEhead", "FAKEtail", "%zz"}},
+		{"hash in password", "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,6 +52,11 @@ func TestHdriverOpenParseErrorHasNoSecret(t *testing.T) {
 	h := &hdriver{ctx: context.Background(), cgroup: make(map[string]*chanGroup)}
 	_, err := h.Open("fsnotify://alice:FAKEhead%zzFAKEtail@postgres/tmp/dsn.txt")
 	assertNoSecret(t, "hdriver.Open", err, "FAKEhead", "FAKEtail", "%zz")
+
+	// url.Parse cuts the fragment first, so its error quotes only the text
+	// before the "#".
+	_, err = h.Open("fsnotify://alice:FAKEhead#FAKEtail@postgres/tmp/dsn.txt")
+	assertNoSecret(t, "hdriver.Open", err, "FAKEhead", "FAKEtail")
 }
 
 var errQuotingDriverSentinel = errors.New("quoting driver failed")
@@ -73,20 +81,14 @@ func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
 		{"url form", "postgres://alice:FAKEpwSecret@db.example.test/appdb", []string{"FAKEpwSecret"}},
 		{"key/value form", "host=db.example.test password='FAKEhead FAKEtail' dbname=appdb", []string{"FAKEhead", "FAKEtail"}},
 		{"url form that does not parse", "postgres://alice:FAKEhead%zzFAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail", "%zz"}},
+		// url.Parse cuts the fragment first, so its error quotes only the
+		// text before the "#".
+		{"url form with a hash in the password", "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail"}},
+		{"url form with a hash and a slash in the password", "postgres://alice:FAKEhead#FAKEmid/FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEmid", "FAKEtail"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			cg := &chanGroup{
-				name:      "fsnotify://postgres/tmp/dsn.txt",
-				value:     tc.dsn,
-				parentCtx: ctx,
-				ctx:       ctx,
-				cancel:    cancel,
-				sqlDriver: &driverInstance{driver: quotingDriver{}},
-			}
-			_, err := cg.Open()
+			_, err := openWithDriver(quotingDriver{}, tc.dsn)
 			assertNoSecret(t, "chanGroup.Open", err, tc.secrets...)
 		})
 	}
@@ -103,5 +105,39 @@ func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
 	}
 	if _, err := cg.Open(); !errors.Is(err, errQuotingDriverSentinel) {
 		t.Errorf("chanGroup.Open: errors.Is(err, driver error) = false for %v", err)
+	}
+}
+
+// openWithDriver opens dsn through a chanGroup with the driver d.
+func openWithDriver(d driver.Driver, dsn string) (driver.Conn, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cg := &chanGroup{
+		name:      "fsnotify://postgres/tmp/dsn.txt",
+		value:     dsn,
+		parentCtx: ctx,
+		ctx:       ctx,
+		cancel:    cancel,
+		sqlDriver: &driverInstance{driver: d},
+	}
+	return cg.Open()
+}
+
+// TestChanGroupOpenLibPQErrorHasNoSecret uses the real lib/pq driver. Each
+// connection string fails in the parser of the driver, before it dials.
+func TestChanGroupOpenLibPQErrorHasNoSecret(t *testing.T) {
+	cases := []struct {
+		name    string
+		dsn     string
+		secrets []string
+	}{
+		{"url form with a hash in the password", "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail"}},
+		{"url form with a bad escape in the password", "postgres://alice:FAKEhead%zzFAKEtail@db.example.test/appdb", []string{"FAKEhead", "FAKEtail", "%zz"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := openWithDriver(&pq.Driver{}, tc.dsn)
+			assertNoSecret(t, "chanGroup.Open", err, tc.secrets...)
+		})
 	}
 }

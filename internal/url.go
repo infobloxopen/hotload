@@ -607,6 +607,12 @@ func secretsOf(dsn string) []string {
 		if colon := strings.Index(userinfo, ":"); colon >= 0 {
 			raw := userinfo[colon+1:]
 			add(raw, unescapeOrRaw(raw))
+			if end := strings.IndexAny(raw, "/?#"); end >= 0 {
+				// url.Parse ends the host at the first "/", "?" or "#",
+				// so its error quotes only this part of the password
+				// (for example `invalid port ":part" after host`).
+				add(raw[:end], unescapeOrRaw(raw[:end]))
+			}
 		}
 	}
 	querySecrets := func(rest string) {
@@ -722,7 +728,7 @@ func RedactError(err error, dsn string) error {
 	changed := false
 
 	var uerr *url.Error
-	if dsn != "" && errors.As(err, &uerr) && (uerr.URL == dsn || uerr.URL == strings.TrimSpace(dsn)) {
+	if dsn != "" && errors.As(err, &uerr) && urlErrorIsFor(uerr.URL, dsn) {
 		reason := "invalid connection string"
 		if uerr.Err != nil && !strings.Contains(uerr.Err.Error(), `"`) {
 			// A reason without a quoted part of the input (for example
@@ -767,6 +773,26 @@ func RedactError(err error, dsn string) error {
 		return err
 	}
 	return &redactedError{msg: msg, err: err}
+}
+
+// urlErrorIsFor reports whether a *url.Error with the URL u is for the
+// connection string dsn. u is dsn, or dsn without its surrounding spaces,
+// or the start of dsn up to a "#", "?" or "/". url.Parse cuts the
+// fragment before it parses the rest, so its error for a password with a
+// raw "#" has only the text before the "#".
+func urlErrorIsFor(u, dsn string) bool {
+	if u == "" {
+		return false
+	}
+	for _, d := range []string{dsn, strings.TrimSpace(dsn)} {
+		if u == d {
+			return true
+		}
+		if strings.HasPrefix(d, u) && strings.IndexByte("#?/", d[len(u)]) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // quotedForms returns s and the forms that s takes inside a message that

@@ -15,6 +15,16 @@ func TestRedactError(t *testing.T) {
 	if parseErr == nil {
 		t.Fatal("expected a parse error")
 	}
+	// url.Parse cuts the fragment first: the URL of this error is the DSN
+	// up to the "#".
+	_, hashParseErr := url.Parse("postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb")
+	if hashParseErr == nil {
+		t.Fatal("expected a parse error")
+	}
+	_, shortHashParseErr := url.Parse("postgres://alice:ab#FAKEtail@db.example.test/appdb")
+	if shortHashParseErr == nil {
+		t.Fatal("expected a parse error")
+	}
 
 	cases := []struct {
 		name      string
@@ -88,6 +98,43 @@ func TestRedactError(t *testing.T) {
 			err:    fmt.Errorf(`missing "=" after %q in connection info string": %w`, "FAKEtail", sentinel),
 			dsn:    "host=db.example.test password=FAKEhead FAKEtail dbname=appdb",
 			absent: []string{"FAKEtail"},
+		},
+		{
+			name:   "url.Error for a DSN with a hash in the password",
+			err:    hashParseErr,
+			dsn:    "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb",
+			absent: []string{"FAKEhead", "FAKEtail"},
+		},
+		{
+			name:   "url.Error for a DSN with a hash in the password, with spaces around the DSN",
+			err:    hashParseErr,
+			dsn:    " postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb\n",
+			absent: []string{"FAKEhead", "FAKEtail"},
+		},
+		{
+			// Shorter than minSecretLen: only the url.Error branch hides it.
+			name:   "url.Error for a DSN with a short password part before a hash",
+			err:    shortHashParseErr,
+			dsn:    "postgres://alice:ab#FAKEtail@db.example.test/appdb",
+			absent: []string{`:ab"`, "FAKEtail"},
+		},
+		{
+			name:   "message quotes the part of the password before a hash",
+			err:    fmt.Errorf("parse %q: invalid port %q after host: %w", "postgres://alice:FAKEhead", ":FAKEhead", sentinel),
+			dsn:    "postgres://alice:FAKEhead#FAKEtail@db.example.test/appdb",
+			absent: []string{"FAKEhead", "FAKEtail"},
+		},
+		{
+			name:   "message quotes the part of the password before a question mark",
+			err:    fmt.Errorf("invalid port %q after host: %w", ":FAKEhead", sentinel),
+			dsn:    "postgres://alice:FAKEhead?FAKEtail@db.example.test/appdb",
+			absent: []string{"FAKEhead"},
+		},
+		{
+			name:   "message quotes the part of the password before a slash",
+			err:    fmt.Errorf("invalid port %q after host: %w", ":FAKEhead", sentinel),
+			dsn:    "postgres://alice:FAKEhead/FAKEtail@db.example.test/appdb",
+			absent: []string{"FAKEhead"},
 		},
 		{
 			name:      "message without the DSN is unchanged",
