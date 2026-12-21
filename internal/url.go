@@ -838,6 +838,24 @@ func (e *redactedError) Unwrap() error { return e.err }
 // inner error (for example `invalid port ":12" after host`). Such an inner
 // message is replaced as a whole; one without quotes is kept.
 func RedactError(err error, dsns ...string) error {
+	return redactError(err, RedactUrl, dsns)
+}
+
+// RedactOpenError is RedactError for the error of a driver that opened
+// opened, a form of the connection string value (for example value with
+// the driver options added). It finds the secrets of both. Each of them is
+// replaced as a whole by the RedactUrl form of value, not of opened: the
+// driver options encode the URL again, and a password with a raw "?" or
+// "/" then becomes a query key or a path, which the RedactUrl form of
+// opened keeps.
+func RedactOpenError(err error, value, opened string) error {
+	redacted := RedactUrl(value)
+	return redactError(err, func(string) string { return redacted }, []string{opened, value})
+}
+
+// redactError is RedactError, with redact giving the replacement of each
+// whole connection string.
+func redactError(err error, redact func(string) string, dsns []string) error {
 	if err == nil {
 		return nil
 	}
@@ -857,7 +875,7 @@ func RedactError(err error, dsns ...string) error {
 				// example "missing protocol scheme") is safe to keep.
 				reason = uerr.Err.Error()
 			}
-			msg = uerr.Op + " " + RedactUrl(dsn) + ": " + reason
+			msg = uerr.Op + " " + redact(dsn) + ": " + reason
 			changed = true
 			break
 		}
@@ -870,7 +888,7 @@ func RedactError(err error, dsns ...string) error {
 		if len(dsn) < minSecretLen {
 			continue
 		}
-		redacted := RedactUrl(dsn)
+		redacted := redact(dsn)
 		for i, q := range quotedForms(dsn) {
 			repl := redacted
 			if i > 0 {

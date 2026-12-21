@@ -104,6 +104,11 @@ func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
 		{"driver options and an at sign after a question mark in the password", "postgres://alice:?P@$<H+7!}_C*@db.example.test/appdb", options, []string{"P%40"}},
 		{"driver options, two question marks and a long word in the password", "postgres://alice:?FKX?M+longword9@db.example.test/appdb", options, []string{"FKX%3F"}},
 		{"driver options and a path in the password", "postgres://alice:/FK<x,y>pw?x@db.example.test/appdb", options, []string{"FK%3C", "%3Epw"}},
+		// Each part of these passwords is shorter than minSecretLen. The
+		// merged DSN is replaced as a whole by the RedactUrl form of the
+		// DSN as it was read.
+		{"driver options and short parts after a question mark in the password", "postgres://alice:?TBC=TD 4D0@db.example.test/appdb", options, []string{"TBC", "4D0"}},
+		{"driver options and short parts around an at sign in the password", "postgres://alice:XN@?QA@db.example.test/appdb", options, []string{"XN@", "?QA"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,6 +129,25 @@ func TestChanGroupOpenDriverErrorHasNoSecret(t *testing.T) {
 	}
 	if _, err := cg.Open(); !errors.Is(err, errQuotingDriverSentinel) {
 		t.Errorf("chanGroup.Open: errors.Is(err, driver error) = false for %v", err)
+	}
+}
+
+// TestChanGroupOpenLogFormHasNoSecret checks the RedactUrl form that a
+// managed connection logs. The driver options encode the query again, so
+// the "@" of the password becomes "%40" and the merged DSN has no userinfo.
+func TestChanGroupOpenLogFormHasNoSecret(t *testing.T) {
+	conn, err := openWithDriverOptions(&testConn{}, "postgres://alice:2024?FAKEsecret!Word@db.example.test/appdb", map[string]string{"application_name": "x"})
+	if err != nil {
+		t.Fatalf("chanGroup.Open: %v", err)
+	}
+	mc, ok := conn.(*managedConn)
+	if !ok {
+		t.Fatalf("chanGroup.Open: got %T, expected *managedConn", conn)
+	}
+	for _, s := range []string{"FAKEsecret", "Word"} {
+		if strings.Contains(mc.redactDsn, s) {
+			t.Errorf("chanGroup.Open: log form %q contains secret %q", mc.redactDsn, s)
+		}
 	}
 }
 

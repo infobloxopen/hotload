@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -250,6 +251,23 @@ func TestRedactError(t *testing.T) {
 	}
 	if !errors.Is(got, sentinel) {
 		t.Errorf("RedactError(merged, raw) lost the error chain")
+	}
+
+	// RedactOpenError replaces the form that the driver opened by the
+	// RedactUrl form of the value as it was read. Here each part of the
+	// password is shorter than minSecretLen, and the RedactUrl form of the
+	// opened form keeps the query key "TBC".
+	value := "postgres://alice:?TBC=TD 4D0@db.example.test/appdb"
+	opened := "postgres://alice:?TBC=TD+4D0%40db.example.test%2Fappdb&application_name=x"
+	got = RedactOpenError(fmt.Errorf("cannot parse %q: %w", opened, sentinel), value, opened)
+	if strings.Contains(got.Error(), "TBC") || !strings.Contains(got.Error(), strconv.Quote(RedactUrl(value))) {
+		t.Errorf("RedactOpenError(value, opened) = %q: expected the RedactUrl form of value and no %q", got.Error(), "TBC")
+	}
+	if !errors.Is(got, sentinel) {
+		t.Errorf("RedactOpenError(value, opened) lost the error chain")
+	}
+	if RedactOpenError(nil, value, opened) != nil {
+		t.Errorf("RedactOpenError(nil) is not nil")
 	}
 
 	if RedactError(nil, "postgres://alice:FAKEpwSecret@db.example.test/appdb") != nil {

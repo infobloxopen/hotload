@@ -399,13 +399,15 @@ func (cg *chanGroup) Open() (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	redactDsn := internal.RedactUrl(dsn)
+	// The driver options encode the URL again. A password with a raw "?"
+	// or "/" then becomes a query key or a path of dsn, which the RedactUrl
+	// form of dsn keeps, so the form of cg.value is used.
+	redactDsn := internal.RedactUrl(cg.value)
 	conn, err := cg.sqlDriver.driver.Open(dsn)
 	if err != nil {
 		// Some drivers quote the connection string in their errors. The
-		// driver options change the DSN (the query is encoded again), so
-		// the secrets of both forms are redacted.
-		return conn, internal.RedactError(err, dsn, cg.value)
+		// secrets of both forms are redacted.
+		return conn, internal.RedactOpenError(err, cg.value, dsn)
 	}
 
 	manConn := newManagedConn(cg.ctx, dsn, redactDsn, conn, cg.removeMgdConn)
