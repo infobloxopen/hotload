@@ -58,7 +58,7 @@ func setDSN(dsn string, path string) {
 	if err != nil {
 		Fail(fmt.Sprintf("setDSN: error writing dsn file: %v", err))
 	}
-	log.Printf("setDSN: success writing '%s' to '%s'", dsn, path)
+	log.Printf("setDSN: success writing '%s' to '%s'", internal.RedactUrl(dsn), path)
 
 	// Yield thread to let switch over take place
 	time.Sleep(setDSNSleepDur)
@@ -69,9 +69,9 @@ func setDSN(dsn string, path string) {
 func openDbPostgres(dsn string) *sql.DB {
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
-		Fail(fmt.Sprintf("openDbPostgres: error opening db dsn '%s': %v", dsn, err))
+		Fail(fmt.Sprintf("openDbPostgres: error opening db dsn '%s': %v", internal.RedactUrl(dsn), internal.RedactError(err, dsn)))
 	}
-	log.Printf("openDbPostgres: opened db dsn '%s'", dsn)
+	log.Printf("openDbPostgres: opened db dsn '%s'", internal.RedactUrl(dsn))
 
 	return db
 }

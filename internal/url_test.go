@@ -9,6 +9,9 @@ import (
 )
 
 func TestRedactUrl(t *testing.T) {
+	// Start from an empty secret sink, so that the tokens below do not
+	// depend on the tests that ran before.
+	rss = NewRandomSecretSink(20)
 	nrr := NewNonRandomReader(1)
 	uuid.SetRand(nrr)
 
