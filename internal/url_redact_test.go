@@ -226,8 +226,8 @@ func TestRedactUrlKeyValueForm(t *testing.T) {
 		{
 			name:    "sslpassword",
 			in:      "host=db.example.test sslpassword=FAKEsslPW sslkey=/etc/key.pem dbname=appdb",
-			secrets: []string{"FAKEsslPW"},
-			keep:    []string{"host=db.example.test", "sslkey=/etc/key.pem", "dbname=appdb"},
+			secrets: []string{"FAKEsslPW", "/etc/key.pem"},
+			keep:    []string{"host=db.example.test", "sslkey=", "dbname=appdb"},
 		},
 		{
 			name:    "upper case key",
@@ -492,9 +492,10 @@ func TestRedactUrlAmbiguousText(t *testing.T) {
 }
 
 // TestIsSecretKeyKeepsPaths checks that parameters that name a file or a
-// mode stay readable.
+// mode stay readable. "sslkey" is not in the list: it can hold a private
+// key (see TestIsSecretKeySSLKey).
 func TestIsSecretKeyKeepsPaths(t *testing.T) {
-	for _, k := range []string{"sslkey", "sslcert", "sslrootcert", "passfile", "sslkeylogfile", "sslmode", "require_auth", "authenticator", "host", "dbname"} {
+	for _, k := range []string{"sslcert", "sslrootcert", "passfile", "sslkeylogfile", "sslmode", "require_auth", "authenticator", "host", "dbname"} {
 		if isSecretKey(k) {
 			t.Errorf("isSecretKey(%q) = true, want false", k)
 		}

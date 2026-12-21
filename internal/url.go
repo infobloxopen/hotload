@@ -63,7 +63,7 @@ func init() {
 //   - A URL ("scheme://user:password@host/path?query"). The user name keeps
 //     its first and last character, the password becomes a random token
 //     (the same password gives the same token), and the values of secret
-//     query parameters (see isSecretKey) become random tokens. The fragment
+//     query parameters (see querySecret) become random tokens. The fragment
 //     is dropped. A URL with an "@" after its first "/", "?" or "#" is
 //     ambiguous (see redactURLForm) and gives the placeholder.
 //   - A key/value string ("host=h user=u password=p dbname=d"), with values
@@ -124,7 +124,7 @@ func redactURLForm(scheme, rest string) string {
 
 	user, password, _ := strings.Cut(userinfo, ":")
 	u.User = url.UserPassword(redactUser(unescapeOrRaw(user)), redactSecret(unescapeOrRaw(password)))
-	u.RawQuery = redactQuery(u.RawQuery)
+	u.RawQuery = redactQuery(u.RawQuery, hasInlineFlag(u.RawQuery))
 	u.Fragment, u.RawFragment = "", ""
 	return u.String()
 }
@@ -148,10 +148,25 @@ func queryDecodes(rawQuery string) bool {
 	return true
 }
 
+// hasInlineFlag reports whether a raw query has an "sslinline" parameter,
+// with any value. With this parameter, some drivers read sslcert, sslkey
+// and sslrootcert as PEM text, not as file paths. The key is decoded and
+// matched as in isSecretKey.
+func hasInlineFlag(rawQuery string) bool {
+	for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+		key, _, _ := strings.Cut(part, "=")
+		if k, err := url.QueryUnescape(key); err != nil || normalizeKey(k) == "sslinline" {
+			return true
+		}
+	}
+	return false
+}
+
 // redactQuery redacts the values of secret parameters in a raw query.
 // It edits the query in place, so the order and the encoding of the other
-// parameters do not change.
-func redactQuery(rawQuery string) string {
+// parameters do not change. inline tells if the query has the
+// "sslinline" parameter (see hasInlineFlag).
+func redactQuery(rawQuery string, inline bool) string {
 	if rawQuery == "" {
 		return rawQuery
 	}
@@ -166,7 +181,7 @@ func redactQuery(rawQuery string) string {
 			}
 			continue
 		}
-		if querySecret(part) {
+		if querySecret(part, inline) {
 			parts[i] = key + "=" + redactSecret(value)
 		}
 	}
@@ -174,25 +189,60 @@ func redactQuery(rawQuery string) string {
 }
 
 // querySecret reports whether a query pair can hold a secret. A pair can
-// also hold more pairs separated by ";". A key that does not decode counts
-// as secret.
-func querySecret(part string) bool {
+// also hold more pairs separated by ";". A key or a value that does not
+// decode counts as secret. See valueSecret for the other rules.
+func querySecret(part string, inline bool) bool {
 	for _, sub := range strings.Split(part, ";") {
-		key, _, _ := strings.Cut(sub, "=")
+		key, value, _ := strings.Cut(sub, "=")
 		k, err := url.QueryUnescape(key)
-		if err != nil || isSecretKey(k) {
+		if err != nil {
+			return true
+		}
+		v, err := url.QueryUnescape(value)
+		if err != nil || valueSecret(k, v, inline) {
 			return true
 		}
 	}
 	return false
 }
 
+// valueSecret reports whether the value of a parameter can be a secret:
+// the key is secret (see isSecretKey), the value holds PEM text, or the
+// key names a certificate and inline is true (the value is then PEM text,
+// see hasInlineFlag).
+func valueSecret(key, value string, inline bool) bool {
+	if isSecretKey(key) || looksLikePEM(value) {
+		return true
+	}
+	if inline {
+		switch normalizeKey(key) {
+		case "sslcert", "sslrootcert":
+			return true
+		}
+	}
+	return false
+}
+
+// looksLikePEM reports whether s holds a PEM boundary line, such as
+// "-----BEGIN PRIVATE KEY-----". A value with PEM text is a key or a
+// certificate, not a file path.
+func looksLikePEM(s string) bool {
+	return strings.Contains(strings.ToUpper(s), "-----BEGIN")
+}
+
+// normalizeKey makes a parameter name lower case and removes "_" and "-".
+func normalizeKey(key string) string {
+	return strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(key))
+}
+
 // isSecretKey reports whether the value of a parameter named key can be a
-// secret. The match ignores case, "_" and "-".
+// secret. The match ignores case, "_" and "-". The client key parameter
+// "sslkey" is secret: it can name a file or, with "sslinline", hold the
+// private key.
 func isSecretKey(key string) bool {
-	k := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(key))
+	k := normalizeKey(key)
 	switch k {
-	case "pass", "passwd", "pwd", "pw", "key", "sig", "auth":
+	case "pass", "passwd", "pwd", "pw", "key", "sig", "auth", "sslkey":
 		return true
 	}
 	for _, s := range []string{
@@ -289,7 +339,7 @@ func redactKeyValueForm(dsn string) string {
 		switch k := strings.ToLower(key); {
 		case k == "user" || k == "username":
 			raw = redactUser(value.String())
-		case isSecretKey(k):
+		case valueSecret(k, value.String(), false):
 			raw = redactSecret(value.String())
 		}
 		out = append(out, key+"="+raw)
