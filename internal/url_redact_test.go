@@ -170,8 +170,8 @@ func TestRedactUrlQueryParams(t *testing.T) {
 		{
 			name:    "key with bad escape",
 			in:      "postgres://db.example.test/appdb?pass%zz=FAKEbadkey",
-			secrets: []string{"FAKEbadkey"},
-			keep:    []string{"db.example.test/appdb"},
+			secrets: []string{"FAKEbadkey", "db.example.test"},
+			keep:    []string{"postgres://"},
 		},
 		{
 			name:    "repeated password",
@@ -236,10 +236,16 @@ func TestRedactUrlKeyValueForm(t *testing.T) {
 			keep:    []string{"host=db.example.test", "dbname=appdb"},
 		},
 		{
+			name:    "secret keyword",
+			in:      "host=db.example.test oauth_client_secret=FAKEcs scram_client_key=FAKEck dbname=appdb",
+			secrets: []string{"FAKEcs", "FAKEck"},
+			keep:    []string{"host=db.example.test", "dbname=appdb"},
+		},
+		{
+			// Keys that are not libpq keywords give the placeholder.
 			name:    "secret and token keys",
 			in:      "host=db.example.test client_secret=FAKEcs auth_token=FAKEtok dbname=appdb",
-			secrets: []string{"FAKEcs", "FAKEtok"},
-			keep:    []string{"host=db.example.test", "dbname=appdb"},
+			secrets: []string{"FAKEcs", "FAKEtok", "db.example.test"},
 		},
 		{
 			name:    "passfile is a path and stays",
@@ -352,6 +358,139 @@ func TestRedactUrlFailsClosed(t *testing.T) {
 		}
 		if strings.Contains(got, "FAKE") || strings.Contains(got, "db.example.test") {
 			t.Errorf("RedactUrl(%q) = %q, keeps input text", in, got)
+		}
+	}
+}
+
+// TestRedactUrlAmbiguousText covers input that a password with raw special
+// characters, or a value that holds only a password, can produce. Each
+// gives the placeholder, or redacts every piece of the fake secret.
+func TestRedactUrlAmbiguousText(t *testing.T) {
+	placeholder := "<unparsable dsn redacted>"
+	cases := []redactCase{
+		// A value that holds only a password.
+		{
+			name:    "base64 password with one pad character",
+			in:      "RkFLRXNlY3JldHB3MQ=",
+			secrets: []string{"RkFLRXNlY3JldHB3MQ"},
+			keep:    []string{placeholder},
+		},
+		{
+			name:    "base64 password with two pad characters",
+			in:      "RkFLRXNlY3JldA==",
+			secrets: []string{"RkFLRXNlY3JldA"},
+			keep:    []string{placeholder},
+		},
+		{
+			name:    "password with one equals sign",
+			in:      "FAKEH=2Qo6O5ZZ",
+			secrets: []string{"FAKEH", "2Qo6O5ZZ"},
+			keep:    []string{placeholder},
+		},
+		{
+			name:    "password of letters and digits",
+			in:      "FAKEalnumSecret42",
+			secrets: []string{"FAKEalnumSecret42"},
+			keep:    []string{placeholder},
+		},
+		{
+			name:    "password of word characters",
+			in:      "FAKE-secret.v1_x",
+			secrets: []string{"FAKE-secret.v1_x"},
+			keep:    []string{placeholder},
+		},
+		{
+			name:    "password key only",
+			in:      "password=FAKEonlykv",
+			secrets: []string{"FAKEonlykv"},
+			keep:    []string{"password="},
+		},
+
+		// A raw "&" and a bad escape in a query password.
+		{
+			name:    "query password with bad escape and raw ampersand",
+			in:      "postgres://db.example.test/appdb?password=FAKEpJ^v0(Qu%3&x8d356W-:=V<日!Q}iZZ",
+			secrets: []string{"FAKEpJ", "v0(Qu", "x8d356W", "V<日!Q}iZZ", "db.example.test"},
+			keep:    []string{"postgres://" + placeholder},
+		},
+		{
+			name:    "query password with raw ampersand and odd key",
+			in:      "postgres://db.example.test/appdb?password=FAKEw4&6I8o=0i$V|2GF8ZZ",
+			secrets: []string{"FAKEw4", "6I8o", "2GF8ZZ", "db.example.test"},
+			keep:    []string{"postgres://" + placeholder},
+		},
+		{
+			name:    "query key with space stays",
+			in:      "sqlserver://app:FAKEpw@db.example.test?app+name=svc&database=appdb",
+			secrets: []string{"FAKEpw"},
+			keep:    []string{"@db.example.test", "app+name=svc", "database=appdb"},
+		},
+		{
+			name:    "query value with bad escape",
+			in:      "postgres://db.example.test/appdb?sslmode=disable&password=FAKEaa%zz",
+			secrets: []string{"FAKEaa"},
+			keep:    []string{"postgres://" + placeholder},
+		},
+
+		// Raw white space after the user information.
+		{
+			name:    "key/value text after the query",
+			in:      "postgres://db.example.test/appdb?sslmode=disable password=FAKEmixed",
+			secrets: []string{"FAKEmixed", "db.example.test"},
+			keep:    []string{"postgres://" + placeholder},
+		},
+		{
+			name:    "key/value text after the path",
+			in:      "postgres://db.example.test/appdb password=FAKEpath",
+			secrets: []string{"FAKEpath", "db.example.test"},
+			keep:    []string{"postgres://" + placeholder},
+		},
+		{
+			name:    "tab after the path",
+			in:      "postgres://app:FAKEpw@db.example.test/appdb\tpassword=FAKEtab",
+			secrets: []string{"FAKEpw", "FAKEtab"},
+			keep:    []string{"postgres://" + placeholder},
+		},
+
+		// Secret parameter names.
+		{
+			name:    "url query credential names",
+			in:      "postgres://db.example.test/appdb?apikey=FAKEapikey&api_key=FAKEapi2&access_key=FAKEak&access-key=FAKEak2&credentials=FAKEcred&credential=FAKEcred2&pw=FAKEpw3&sig=FAKEsig&signature=FAKEsig2&key=FAKEkey&auth=FAKEauth&sslmode=disable",
+			secrets: []string{"FAKEapikey", "FAKEapi2", "FAKEak", "FAKEcred", "FAKEpw3", "FAKEsig", "FAKEkey", "FAKEauth"},
+			keep:    []string{"db.example.test/appdb", "sslmode=disable"},
+		},
+		{
+			name:    "url query private key",
+			in:      "snowflake://app:FAKEpw@acct/db?privateKey=FAKEprivkeyBASE64&authenticator=SNOWFLAKE_JWT",
+			secrets: []string{"FAKEpw", "FAKEprivkeyBASE64"},
+			keep:    []string{"@acct/db", "authenticator=SNOWFLAKE_JWT"},
+		},
+		{
+			name:    "key/value credential names",
+			in:      "host=db.example.test apikey=FAKEapikey pw=FAKEpw3 credential=FAKEcred",
+			secrets: []string{"FAKEapikey", "FAKEpw3", "FAKEcred", "db.example.test"},
+			keep:    []string{placeholder},
+		},
+
+		// A raw space in an unquoted key/value password.
+		{
+			name:    "key/value password with raw space",
+			in:      "host=db.example.test password=FAKEZgVODeL t0=W&nW日Ska@+3ZZ dbname=appdb",
+			secrets: []string{"FAKEZgVODeL", "W&nW日Ska@+3ZZ", "db.example.test"},
+			keep:    []string{placeholder},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { checkRedacted(t, tc) })
+	}
+}
+
+// TestIsSecretKeyKeepsPaths checks that parameters that name a file or a
+// mode stay readable.
+func TestIsSecretKeyKeepsPaths(t *testing.T) {
+	for _, k := range []string{"sslkey", "sslcert", "sslrootcert", "passfile", "sslkeylogfile", "sslmode", "require_auth", "authenticator", "host", "dbname"} {
+		if isSecretKey(k) {
+			t.Errorf("isSecretKey(%q) = true, want false", k)
 		}
 	}
 }

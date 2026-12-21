@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -20,11 +21,35 @@ var (
 
 	// schemeRe matches a URL scheme (RFC 3986, section 3.1).
 	schemeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
-	// bareRe matches a single word, such as a host name, that holds no
-	// user information, separator or parameter.
-	bareRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-	// kvKeyRe matches a key of a key/value connection string.
-	kvKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// queryKeyRe matches the name of a query parameter. A key of another
+	// shape can be the tail of a password with a raw "&".
+	queryKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_. -]*$`)
+
+	// kvKeywords are the keys that a key/value connection string can
+	// hold: the connection parameters of libpq, and "username". A string
+	// with any other key is not classified, because a password with a raw
+	// "=" or white space reads as pairs with such keys.
+	kvKeywords = map[string]bool{
+		"host": true, "hostaddr": true, "port": true, "dbname": true,
+		"user": true, "username": true, "password": true, "passfile": true,
+		"require_auth": true, "channel_binding": true, "connect_timeout": true,
+		"client_encoding": true, "options": true, "application_name": true,
+		"fallback_application_name": true, "keepalives": true,
+		"keepalives_idle": true, "keepalives_interval": true,
+		"keepalives_count": true, "tcp_user_timeout": true, "replication": true,
+		"gssencmode": true, "sslmode": true, "requiressl": true,
+		"sslnegotiation": true, "sslcompression": true, "sslcert": true,
+		"sslkey": true, "sslkeylogfile": true, "sslpassword": true,
+		"sslcertmode": true, "sslrootcert": true, "sslcrl": true,
+		"sslcrldir": true, "sslsni": true, "requirepeer": true,
+		"ssl_min_protocol_version": true, "ssl_max_protocol_version": true,
+		"min_protocol_version": true, "max_protocol_version": true,
+		"krbsrvname": true, "gsslib": true, "gssdelegation": true,
+		"service": true, "target_session_attrs": true,
+		"load_balance_hosts": true, "scram_client_key": true,
+		"scram_server_key": true, "oauth_issuer": true, "oauth_client_id": true,
+		"oauth_client_secret": true, "oauth_scope": true,
+	}
 )
 
 func init() {
@@ -33,7 +58,7 @@ func init() {
 
 // RedactUrl returns a form of a connection string that is safe to log.
 //
-// It accepts three forms:
+// It accepts two forms:
 //
 //   - A URL ("scheme://user:password@host/path?query"). The user name keeps
 //     its first and last character, the password becomes a random token
@@ -44,12 +69,14 @@ func init() {
 //   - A key/value string ("host=h user=u password=p dbname=d"), with values
 //     optionally in single quotes and with backslash escapes. The user is
 //     redacted as in the URL form and secret values become random tokens.
-//     The other pairs stay as they are.
-//   - A single word, such as a host name, with no separator.
+//     The other pairs stay as they are. Each key must be a keyword in
+//     kvKeywords (the match ignores case).
 //
 // RedactUrl fails closed: for any other input, and for input of one of
 // these forms that it cannot parse, it returns a fixed placeholder that
-// holds no text of the input after the URL scheme.
+// holds no text of the input after the URL scheme. This includes a single
+// word, because a connection string that holds only a password has this
+// shape.
 func RedactUrl(dsn string) string {
 	if dsn == "" {
 		return ""
@@ -59,14 +86,6 @@ func RedactUrl(dsn string) string {
 	}
 	if strings.Contains(dsn, "=") {
 		return redactKeyValueForm(dsn)
-	}
-	if bareRe.MatchString(dsn) {
-		u, err := url.Parse(dsn)
-		if err != nil || u.Scheme != "" || u.Opaque != "" {
-			return UnparsableDSN
-		}
-		u.User = url.UserPassword(redactUser(""), redactSecret(""))
-		return u.String()
 	}
 	return UnparsableDSN
 }
@@ -92,8 +111,14 @@ func redactURLForm(scheme, rest string) string {
 		hostpart = rest
 	}
 
+	// url.Parse accepts raw white space in the path and the query. A URL
+	// with white space there can hold key/value text, such as
+	// "/appdb password=secret", so it is unparsable.
+	if strings.ContainsFunc(hostpart, unicode.IsSpace) {
+		return unparsable
+	}
 	u, err := url.Parse(scheme + "://" + hostpart)
-	if err != nil || u.Opaque != "" || u.User != nil {
+	if err != nil || u.Opaque != "" || u.User != nil || !queryDecodes(u.RawQuery) {
 		return unparsable
 	}
 
@@ -102,6 +127,23 @@ func redactURLForm(scheme, rest string) string {
 	u.RawQuery = redactQuery(u.RawQuery)
 	u.Fragment, u.RawFragment = "", ""
 	return u.String()
+}
+
+// queryDecodes reports whether each key and each value of a raw query
+// decodes. Pairs are separated by "&" or ";". A bad escape can be part of
+// a password with a raw "&" or "=", so the query cannot be split safely.
+func queryDecodes(rawQuery string) bool {
+	for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+		key, value, _ := strings.Cut(part, "=")
+		k, err := url.QueryUnescape(key)
+		if err != nil || (k != "" && !queryKeyRe.MatchString(k)) {
+			return false
+		}
+		if _, err := url.QueryUnescape(value); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // redactQuery redacts the values of secret parameters in a raw query.
@@ -144,14 +186,18 @@ func querySecret(part string) bool {
 }
 
 // isSecretKey reports whether the value of a parameter named key can be a
-// secret. The match ignores case.
+// secret. The match ignores case, "_" and "-".
 func isSecretKey(key string) bool {
-	k := strings.ToLower(key)
+	k := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(key))
 	switch k {
-	case "pass", "passwd", "pwd":
+	case "pass", "passwd", "pwd", "pw", "key", "sig", "auth":
 		return true
 	}
-	for _, s := range []string{"password", "passphrase", "secret", "token"} {
+	for _, s := range []string{
+		"password", "passphrase", "secret", "token", "credential",
+		"apikey", "accesskey", "privatekey", "clientkey", "serverkey",
+		"signature",
+	} {
 		if strings.Contains(k, s) {
 			return true
 		}
@@ -183,7 +229,7 @@ func redactKeyValueForm(dsn string) string {
 		}
 		key := dsn[start:i]
 		skipSpace()
-		if i >= n || dsn[i] != '=' || !kvKeyRe.MatchString(key) {
+		if i >= n || dsn[i] != '=' || !kvKeywords[strings.ToLower(key)] {
 			return UnparsableDSN
 		}
 		i++
