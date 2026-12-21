@@ -172,6 +172,18 @@ func TestRedactError(t *testing.T) {
 			absent: []string{"FAKEb"},
 		},
 		{
+			name:   "key/value DSN with a question mark and a space in the password",
+			err:    fmt.Errorf(`missing "=" after %q in connection info string"`, "FAKEword"),
+			dsn:    "host=db.example.test password=FAKEa?b=c FAKEword dbname=appdb",
+			absent: []string{"FAKEword"},
+		},
+		{
+			name:   "key/value DSN with text after the closing quote",
+			err:    fmt.Errorf(`missing "=" after %q in connection info string"`, `FA"KE'wo"rd`),
+			dsn:    `host=db.example.test password='x'FA"KE'wo"rd dbname=appdb`,
+			absent: []string{`KE'wo`},
+		},
+		{
 			name:      "message without the DSN is unchanged",
 			err:       fmt.Errorf("connection refused: %w", sentinel),
 			dsn:       "postgres://alice:FAKEpwSecret@db.example.test/appdb",

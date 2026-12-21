@@ -690,39 +690,65 @@ func passwordPieces(raw string) []string {
 }
 
 // looseKeyRe matches "key=" (with optional spaces around "=") at the start
-// of the input or after a space, ";", "&" or "?".
+// of the input or after a space, ";", "&" or "?", as in a URL query or an
+// ADO.NET connection string.
 var looseKeyRe = regexp.MustCompile(`(?:^|[\s;&?])([A-Za-z0-9_.-]+)[ \t]*=[ \t]*`)
+
+// libpqKeyRe matches "key=" (with optional spaces around "=") at the start
+// of the input or after a space or ";". libpq does not end an unquoted
+// value at "?" or "&", so for libpq these are a part of the value.
+var libpqKeyRe = regexp.MustCompile(`(?:^|[\s;])([A-Za-z0-9_.-]+)[ \t]*=[ \t]*`)
 
 // looseSecrets finds the values of sensitive keys in a connection string
 // that does not tokenize, for example "server=h;user id=u;password=p" or
 // a libpq string with an unquoted space in the password. The value of a
-// key ends where the next "key=" starts. It returns the value and each
-// part of it between spaces, quotes, ";" and "&", because an error
-// message can quote one part only. It also returns each part between
-// spaces, and each part between spaces and "=": libpq reads the word after
-// an unquoted space as a key, up to the next space or "=", and its error
-// quotes that word (missing "=" after "b'c\\d").
+// key ends where the next "key=" starts. It finds the keys twice: once as
+// looseKeyRe finds them, and once as libpqKeyRe finds them. It returns the
+// value and each part of it between spaces, quotes, ";" and "&", because
+// an error message can quote one part only. It also returns each part
+// between spaces, and each part between spaces and "=": libpq reads the
+// word after an unquoted space as a key, up to the next space or "=", and
+// its error quotes that word (missing "=" after "b'c\\d"). For the same
+// reason it returns the text after each single quote, up to the next space
+// or "=": libpq ends a quoted value at the closing quote and reads the text
+// right after it as a key.
 func looseSecrets(dsn string) []string {
 	var out []string
-	locs := looseKeyRe.FindAllStringSubmatchIndex(dsn, -1)
-	for i, l := range locs {
-		if !isSecretKey(dsn[l[2]:l[3]]) {
+	for _, re := range []*regexp.Regexp{looseKeyRe, libpqKeyRe} {
+		locs := re.FindAllStringSubmatchIndex(dsn, -1)
+		for i, l := range locs {
+			if !isSecretKey(dsn[l[2]:l[3]]) {
+				continue
+			}
+			end := len(dsn)
+			if i+1 < len(locs) {
+				end = locs[i+1][0]
+			}
+			out = append(out, valueParts(strings.TrimSpace(dsn[l[1]:end]))...)
+		}
+	}
+	return out
+}
+
+// valueParts returns a loose secret value and its parts (see looseSecrets).
+func valueParts(val string) []string {
+	out := []string{val}
+	out = append(out, strings.FieldsFunc(val, func(r rune) bool {
+		return r == ';' || r == '&' || r == '\'' || r == '"' || r == ' ' ||
+			r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f'
+	})...)
+	out = append(out, strings.Fields(val)...)
+	keyWordSep := func(r rune) bool { return r == '=' || unicode.IsSpace(r) }
+	out = append(out, strings.FieldsFunc(val, keyWordSep)...)
+	for i, c := range val {
+		if c != '\'' {
 			continue
 		}
-		end := len(dsn)
-		if i+1 < len(locs) {
-			end = locs[i+1][0]
+		word := val[i+1:]
+		if end := strings.IndexFunc(word, keyWordSep); end >= 0 {
+			word = word[:end]
 		}
-		val := strings.TrimSpace(dsn[l[1]:end])
-		out = append(out, val)
-		out = append(out, strings.FieldsFunc(val, func(r rune) bool {
-			return r == ';' || r == '&' || r == '\'' || r == '"' || r == ' ' ||
-				r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f'
-		})...)
-		out = append(out, strings.Fields(val)...)
-		out = append(out, strings.FieldsFunc(val, func(r rune) bool {
-			return r == '=' || unicode.IsSpace(r)
-		})...)
+		out = append(out, word)
 	}
 	return out
 }

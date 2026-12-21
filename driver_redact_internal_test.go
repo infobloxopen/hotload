@@ -216,6 +216,12 @@ func TestChanGroupOpenLibPQErrorHasNoSecret(t *testing.T) {
 		{"url form with a port-like part and a question mark in the password", "postgres://alice:2024?FAKEb+c=d@db.example.test/appdb", []string{"FAKEb"}},
 		{"url form with a question mark at the start of the password", "postgres://alice:?FAKEb+FAKEc=@db.example.test/appdb", []string{"FAKEb", "FAKEc"}},
 		{"url form with an at sign and a question mark in the password", "postgres://alice:@x?FAKEb+c=d@db.example.test/appdb", []string{"FAKEb"}},
+		// libpq does not end an unquoted value at "?" or "&".
+		{"key/value form with a question mark and a space in the password", "host=db.example.test user=alice password=FAKEa?b=c FAKEword dbname=appdb", []string{"FAKEa", "FAKEword"}},
+		{"key/value form with an ampersand and a space in the password", "host=db.example.test password=FAKE&h=x PlainWord9 dbname=appdb", []string{"PlainWord9"}},
+		// libpq ends the quoted value at the second quote and reads the
+		// text after it as a key.
+		{"key/value form with text after the closing quote", `host=db.example.test password='x'FA"KE'wo"rd dbname=appdb`, []string{`KE'wo`}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
