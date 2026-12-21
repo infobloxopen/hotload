@@ -246,7 +246,9 @@ func (h *hdriver) OpenConnector(name string) (driver.Connector, error) {
 func (h *hdriver) getGroup(name string, pin bool) (*group, error) {
 	uri, err := url.Parse(name)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrMalformedConnectionString, err)
+		// Leave out the parse error: it quotes name, and a connection
+		// string given here by mistake can hold a password.
+		return nil, fmt.Errorf("%w: cannot parse it as a URL", ErrMalformedConnectionString)
 	}
 
 	h.mu.Lock()

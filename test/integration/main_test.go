@@ -119,9 +119,11 @@ func requirePostgres(t *testing.T) {
 			"CREATE TABLE IF NOT EXISTS test (cnum INT, csource TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
 			"GRANT ALL ON test TO PUBLIC",
 		}
-		for _, stmt := range stmts {
+		for i, stmt := range stmts {
 			if _, setupErr = adminDB.Exec(stmt); setupErr != nil {
-				setupErr = fmt.Errorf("setup %q: %w", stmt, setupErr)
+				// Name the statement by its index: one statement holds
+				// a password.
+				setupErr = fmt.Errorf("setup statement %d: %w", i, setupErr)
 				return
 			}
 		}

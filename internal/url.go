@@ -2,41 +2,285 @@ package internal
 
 import (
 	"net/url"
+	"regexp"
+	"strings"
+	"unicode/utf8"
 )
+
+// UnparsableDSN replaces a connection string that RedactUrl cannot
+// classify. It holds no text of the input.
+const UnparsableDSN = "<unparsable dsn redacted>"
+
+// redactStr replaces the middle of a user name, and a secret when no
+// random token is available.
+const redactStr = "---"
 
 var (
 	rss SecretSink
+
+	// schemeRe matches a URL scheme (RFC 3986, section 3.1).
+	schemeRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
+	// bareRe matches a single word, such as a host name, that holds no
+	// user information, separator or parameter.
+	bareRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	// kvKeyRe matches a key of a key/value connection string.
+	kvKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 func init() {
 	rss = NewRandomSecretSink(20)
 }
 
-// RedactUrl redacts the user/pass components of the url
-func RedactUrl(dsnUrl string) string {
-	redactStr := "---"
-	uri, err := url.Parse(dsnUrl)
-	if err != nil {
-		return dsnUrl
+// RedactUrl returns a form of a connection string that is safe to log.
+//
+// It accepts three forms:
+//
+//   - A URL ("scheme://user:password@host/path?query"). The user name keeps
+//     its first and last character, the password becomes a random token
+//     (the same password gives the same token), and the values of secret
+//     query parameters (see isSecretKey) become random tokens. The user
+//     information runs to the last "@", so a password that holds a raw "/",
+//     "?", "#" or "@" is redacted too. The fragment is dropped.
+//   - A key/value string ("host=h user=u password=p dbname=d"), with values
+//     optionally in single quotes and with backslash escapes. The user is
+//     redacted as in the URL form and secret values become random tokens.
+//     The other pairs stay as they are.
+//   - A single word, such as a host name, with no separator.
+//
+// RedactUrl fails closed: for any other input, and for input of one of
+// these forms that it cannot parse, it returns a fixed placeholder that
+// holds no text of the input after the URL scheme.
+func RedactUrl(dsn string) string {
+	if dsn == "" {
+		return ""
+	}
+	if scheme, rest, ok := strings.Cut(dsn, "://"); ok && schemeRe.MatchString(scheme) {
+		return redactURLForm(scheme, rest)
+	}
+	if strings.Contains(dsn, "=") {
+		return redactKeyValueForm(dsn)
+	}
+	if bareRe.MatchString(dsn) {
+		u, err := url.Parse(dsn)
+		if err != nil || u.Scheme != "" || u.Opaque != "" {
+			return UnparsableDSN
+		}
+		u.User = url.UserPassword(redactUser(""), redactSecret(""))
+		return u.String()
+	}
+	return UnparsableDSN
+}
+
+// redactURLForm redacts "scheme://" + rest.
+func redactURLForm(scheme, rest string) string {
+	unparsable := scheme + "://" + UnparsableDSN
+
+	// The user information runs to the last "@". A password may hold a raw
+	// "/", "?", "#" or "@", which url.Parse would read as the end of the
+	// host or as a second "@". If a later "@" is in the path or the query,
+	// more text is redacted than needed, which is safe.
+	var userinfo, hostpart string
+	if i := strings.LastIndex(rest, "@"); i >= 0 {
+		userinfo, hostpart = rest[:i], rest[i+1:]
+	} else {
+		hostpart = rest
 	}
 
-	username := uri.User.Username()
-	if len(username) <= 0 {
+	u, err := url.Parse(scheme + "://" + hostpart)
+	if err != nil || u.Opaque != "" || u.User != nil {
+		return unparsable
+	}
+
+	user, password, _ := strings.Cut(userinfo, ":")
+	u.User = url.UserPassword(redactUser(unescapeOrRaw(user)), redactSecret(unescapeOrRaw(password)))
+	u.RawQuery = redactQuery(u.RawQuery)
+	u.Fragment, u.RawFragment = "", ""
+	return u.String()
+}
+
+// redactQuery redacts the values of secret parameters in a raw query.
+// It edits the query in place, so the order and the encoding of the other
+// parameters do not change.
+func redactQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return rawQuery
+	}
+	parts := strings.Split(rawQuery, "&")
+	for i, part := range parts {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok {
+			// Not a key=value pair. It can be the tail of a password
+			// that holds a raw "&".
+			if part != "" {
+				parts[i] = redactStr
+			}
+			continue
+		}
+		if querySecret(part) {
+			parts[i] = key + "=" + redactSecret(value)
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+// querySecret reports whether a query pair can hold a secret. A pair can
+// also hold more pairs separated by ";". A key that does not decode counts
+// as secret.
+func querySecret(part string) bool {
+	for _, sub := range strings.Split(part, ";") {
+		key, _, _ := strings.Cut(sub, "=")
+		k, err := url.QueryUnescape(key)
+		if err != nil || isSecretKey(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSecretKey reports whether the value of a parameter named key can be a
+// secret. The match ignores case.
+func isSecretKey(key string) bool {
+	k := strings.ToLower(key)
+	switch k {
+	case "pass", "passwd", "pwd":
+		return true
+	}
+	for _, s := range []string{"password", "passphrase", "secret", "token"} {
+		if strings.Contains(k, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactKeyValueForm redacts a key/value connection string in the format
+// of libpq: pairs separated by white space, "key = value", values in
+// single quotes when they hold white space, and backslash escapes. Input
+// that does not follow this format gives the placeholder.
+func redactKeyValueForm(dsn string) string {
+	var out []string
+	i, n := 0, len(dsn)
+	skipSpace := func() {
+		for i < n && isSpace(dsn[i]) {
+			i++
+		}
+	}
+	for {
+		skipSpace()
+		if i >= n {
+			break
+		}
+
+		start := i
+		for i < n && dsn[i] != '=' && !isSpace(dsn[i]) {
+			i++
+		}
+		key := dsn[start:i]
+		skipSpace()
+		if i >= n || dsn[i] != '=' || !kvKeyRe.MatchString(key) {
+			return UnparsableDSN
+		}
+		i++
+		skipSpace()
+
+		var value strings.Builder
+		valueStart := i
+		if i < n && dsn[i] == '\'' {
+			i++
+			closed := false
+			for i < n {
+				c := dsn[i]
+				i++
+				switch c {
+				case '\\':
+					if i >= n {
+						return UnparsableDSN
+					}
+					value.WriteByte(dsn[i])
+					i++
+				case '\'':
+					closed = true
+				default:
+					value.WriteByte(c)
+				}
+				if closed {
+					break
+				}
+			}
+			if !closed || (i < n && !isSpace(dsn[i])) {
+				return UnparsableDSN
+			}
+		} else {
+			for i < n && !isSpace(dsn[i]) {
+				c := dsn[i]
+				i++
+				switch c {
+				case '\\':
+					if i >= n {
+						return UnparsableDSN
+					}
+					value.WriteByte(dsn[i])
+					i++
+				case '=', ';', '\'':
+					// Not libpq format (for example "a=b;c=d"): the
+					// pairs cannot be told apart.
+					return UnparsableDSN
+				default:
+					value.WriteByte(c)
+				}
+			}
+		}
+		raw := dsn[valueStart:i]
+
+		switch k := strings.ToLower(key); {
+		case k == "user" || k == "username":
+			raw = redactUser(value.String())
+		case isSecretKey(k):
+			raw = redactSecret(value.String())
+		}
+		out = append(out, key+"="+raw)
+	}
+	if len(out) == 0 {
+		return UnparsableDSN
+	}
+	return strings.Join(out, " ")
+}
+
+// isSpace matches the white space of libpq (C isspace).
+func isSpace(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '\f', '\v':
+		return true
+	}
+	return false
+}
+
+// redactUser keeps the first and the last character of a user name.
+func redactUser(username string) string {
+	if username == "" {
 		username = "user"
 	}
-	redactUser := username[0:1] + redactStr + username[len(username)-1:]
+	first, _ := utf8.DecodeRuneInString(username)
+	last, _ := utf8.DecodeLastRuneInString(username)
+	return string(first) + redactStr + string(last)
+}
 
-	password, _ := uri.User.Password()
-	if len(password) <= 0 {
-		password = "password"
+// redactSecret returns the random token for a secret. An empty secret
+// gets the token of the word "password", as before.
+func redactSecret(secret string) string {
+	if secret == "" {
+		secret = "password"
 	}
-	//redactPass := password[0:1] + redactStr + password[len(password)-1:]
-	redactPass, err := rss.Add(password)
+	token, err := rss.Add(secret)
 	if err != nil {
-		// Ignore error and return fake blanked out passwd
-		redactPass = redactStr
+		return redactStr
 	}
+	return token
+}
 
-	uri.User = url.UserPassword(redactUser, redactPass)
-	return uri.String()
+func unescapeOrRaw(s string) string {
+	if u, err := url.PathUnescape(s); err == nil {
+		return u
+	}
+	return s
 }
