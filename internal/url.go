@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -706,7 +708,8 @@ func (e *redactedError) Unwrap() error { return e.err }
 // RedactError returns err unchanged if its message does not contain the
 // connection string dsn or one of its secrets. Otherwise it returns an
 // error with the same chain (errors.Is, errors.As) and a message in which
-// dsn is replaced by RedactUrl(dsn) and each secret by "---".
+// dsn is replaced by RedactUrl(dsn) and each secret by "---". It also
+// finds dsn and each secret in the form that %q or %+q gives them.
 //
 // A *url.Error for dsn can also quote parts of the input in its inner
 // error (for example `invalid port ":12" after host`). Such an inner
@@ -729,12 +732,33 @@ func RedactError(err error, dsn string) error {
 		msg = uerr.Op + " " + RedactUrl(dsn) + ": " + reason
 		changed = true
 	}
-	if len(dsn) >= minSecretLen && strings.Contains(msg, dsn) {
-		msg = strings.ReplaceAll(msg, dsn, RedactUrl(dsn))
-		changed = true
+	// The whole DSN first, in each form, so that a secret that is replaced
+	// first does not hide the rest of the DSN.
+	if len(dsn) >= minSecretLen {
+		redacted := RedactUrl(dsn)
+		for i, q := range quotedForms(dsn) {
+			if strings.Contains(msg, q) {
+				repl := redacted
+				if i > 0 {
+					// Keep the message well formed inside its quotes.
+					repl = strings.Trim(strconv.QuoteToASCII(redacted), `"`)
+				}
+				msg = strings.ReplaceAll(msg, q, repl)
+				changed = true
+			}
+		}
 	}
+	// Then each secret, the longest first, so that a short secret that is a
+	// part of a longer one does not hide the rest of it.
+	var forms []string
 	for _, s := range secretsOf(dsn) {
-		if len(s) >= minSecretLen && strings.Contains(msg, s) {
+		if len(s) >= minSecretLen {
+			forms = append(forms, quotedForms(s)...)
+		}
+	}
+	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
+	for _, s := range forms {
+		if strings.Contains(msg, s) {
 			msg = strings.ReplaceAll(msg, s, redactStr)
 			changed = true
 		}
@@ -743,4 +767,27 @@ func RedactError(err error, dsn string) error {
 		return err
 	}
 	return &redactedError{msg: msg, err: err}
+}
+
+// quotedForms returns s and the forms that s takes inside a message that
+// quotes it with %q or %+q (strconv.Quote and strconv.QuoteToASCII,
+// without the outer quotes). These differ from s when s holds a
+// backslash, a double quote, a control character or, for %+q, a
+// non-ASCII character. A form that is the same as s is not repeated.
+func quotedForms(s string) []string {
+	out := []string{s}
+	for _, q := range []string{strconv.Quote(s), strconv.QuoteToASCII(s)} {
+		q = q[1 : len(q)-1]
+		dup := false
+		for _, o := range out {
+			if o == q {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, q)
+		}
+	}
+	return out
 }
