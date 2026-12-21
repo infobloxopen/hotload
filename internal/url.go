@@ -38,9 +38,9 @@ func init() {
 //   - A URL ("scheme://user:password@host/path?query"). The user name keeps
 //     its first and last character, the password becomes a random token
 //     (the same password gives the same token), and the values of secret
-//     query parameters (see isSecretKey) become random tokens. The user
-//     information runs to the last "@", so a password that holds a raw "/",
-//     "?", "#" or "@" is redacted too. The fragment is dropped.
+//     query parameters (see isSecretKey) become random tokens. The fragment
+//     is dropped. A URL with an "@" after its first "/", "?" or "#" is
+//     ambiguous (see redactURLForm) and gives the placeholder.
 //   - A key/value string ("host=h user=u password=p dbname=d"), with values
 //     optionally in single quotes and with backslash escapes. The user is
 //     redacted as in the URL form and secret values become random tokens.
@@ -75,13 +75,19 @@ func RedactUrl(dsn string) string {
 func redactURLForm(scheme, rest string) string {
 	unparsable := scheme + "://" + UnparsableDSN
 
-	// The user information runs to the last "@". A password may hold a raw
-	// "/", "?", "#" or "@", which url.Parse would read as the end of the
-	// host or as a second "@". If a later "@" is in the path or the query,
-	// more text is redacted than needed, which is safe.
+	// The user information runs to the last "@", so a raw "@" or ":" in a
+	// password is redacted. If an "@" comes after the first "/", "?" or
+	// "#", the input has two readings: a password with a raw "/", "?" or
+	// "#", or an "@" in the path, query or fragment (for example
+	// "postgres://h/db?password=a@b"). Each reading puts a part of a
+	// possible secret in the other's host, so the input is unparsable.
 	var userinfo, hostpart string
-	if i := strings.LastIndex(rest, "@"); i >= 0 {
-		userinfo, hostpart = rest[:i], rest[i+1:]
+	at := strings.LastIndex(rest, "@")
+	if delim := strings.IndexAny(rest, "/?#"); at >= 0 && delim >= 0 && at > delim {
+		return unparsable
+	}
+	if at >= 0 {
+		userinfo, hostpart = rest[:at], rest[at+1:]
 	} else {
 		hostpart = rest
 	}

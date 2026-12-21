@@ -48,30 +48,54 @@ func TestRedactUrlURLForm(t *testing.T) {
 			name:    "digits then hash",
 			in:      "postgres://app:1234#FAKEtail@db.example.test/appdb",
 			secrets: []string{"1234", "FAKEtail"},
-			keep:    []string{"db.example.test", "appdb"},
+			keep:    []string{"postgres://"},
 		},
 		{
 			name:    "digits then slash",
 			in:      "postgres://app:1234/FAKEtail@db.example.test/appdb",
 			secrets: []string{"1234", "FAKEtail"},
-			keep:    []string{"db.example.test", "appdb"},
+			keep:    []string{"postgres://"},
 		},
 		{
 			name:    "digits then question mark",
 			in:      "postgres://app:1234?FAKEtail@db.example.test/appdb",
 			secrets: []string{"1234", "FAKEtail"},
-			keep:    []string{"db.example.test", "appdb"},
+			keep:    []string{"postgres://"},
 		},
 		{
 			name:    "all special characters raw",
 			in:      "postgres://app:FAKEaa/#?@:%zz FAKEbb@db.example.test/appdb",
 			secrets: []string{"FAKEaa", "FAKEbb"},
-			keep:    []string{"db.example.test", "appdb"},
+			keep:    []string{"postgres://"},
 		},
 		{
-			name:    "user only with at sign in query",
-			in:      "postgres://db.example.test/appdb?application_name=svc@FAKEnotSecret",
-			secrets: nil,
+			name:    "raw at and colon keep the host",
+			in:      "postgres://app:FAKEaa@:%zz &FAKEbb@db.example.test/appdb",
+			secrets: []string{"FAKEaa", "FAKEbb"},
+			keep:    []string{"@db.example.test/appdb"},
+		},
+		{
+			name:    "at sign in a secret query value",
+			in:      "postgres://db.example.test/appdb?password=FAKEaa@FAKEbb",
+			secrets: []string{"FAKEaa", "FAKEbb", "a---", "---F"},
+			keep:    []string{"postgres://"},
+		},
+		{
+			name:    "at sign in a secret query value with userinfo",
+			in:      "postgres://app:FAKEpw@db.example.test/appdb?sslpassword=FAKEaa@FAKEbb&sslmode=disable",
+			secrets: []string{"FAKEpw", "FAKEaa", "FAKEbb"},
+			keep:    []string{"postgres://"},
+		},
+		{
+			name:    "at sign in the path",
+			in:      "postgres://app:FAKEpw@db.example.test/FAKEaa@FAKEbb",
+			secrets: []string{"FAKEpw", "FAKEaa", "FAKEbb"},
+			keep:    []string{"postgres://"},
+		},
+		{
+			name:    "at sign in the fragment",
+			in:      "postgres://db.example.test/appdb#FAKEaa@FAKEbb",
+			secrets: []string{"FAKEaa", "FAKEbb"},
 			keep:    []string{"postgres://"},
 		},
 	}
@@ -89,13 +113,20 @@ func TestRedactUrlURLForm(t *testing.T) {
 		{"space", " ", "%20"},
 		{"ampersand", "&", "%26"},
 	}
+	// A raw "/", "?" or "#" before the "@" makes the URL ambiguous, so
+	// only the scheme stays. All other forms keep the host.
+	ambiguous := map[string]bool{"/": true, "#": true, "?": true}
 	for _, sp := range specials {
 		for _, form := range []struct{ label, sep string }{{"raw", sp.raw}, {"encoded", sp.encoded}} {
+			keep := []string{"db.example.test:5432", "/appdb", "sslmode=disable"}
+			if ambiguous[form.sep] {
+				keep = []string{"postgres://"}
+			}
 			cases = append(cases, redactCase{
 				name:    sp.label + " " + form.label,
 				in:      "postgres://app:FAKEaa" + form.sep + "FAKEbb@db.example.test:5432/appdb?sslmode=disable",
 				secrets: []string{"FAKEaa", "FAKEbb"},
-				keep:    []string{"db.example.test:5432", "/appdb", "sslmode=disable"},
+				keep:    keep,
 			})
 		}
 	}
@@ -312,6 +343,8 @@ func TestRedactUrlFailsClosed(t *testing.T) {
 		"host=db.example.test password='FAKEunbalanced",
 		"app:FAKEmy@tcp(db.example.test:3306)/appdb",
 		"%%%FAKEpct",
+		"postgres://db.example.test/appdb?password=FAKEaa@FAKEbb",
+		"postgres://app:FAKEaa/FAKEbb@db.example.test/appdb",
 	} {
 		got := RedactUrl(in)
 		if !strings.Contains(got, "<unparsable dsn redacted>") {
